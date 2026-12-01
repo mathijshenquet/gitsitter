@@ -27,12 +27,37 @@ fn main() {
 
     // Rebuild when the commit changes. HEAD only changes on branch switches, so
     // also watch the ref it points at (where new commits on a branch land) and
-    // packed-refs (where refs live after `git pack-refs`).
-    println!("cargo:rerun-if-changed=.git/HEAD");
-    println!("cargo:rerun-if-changed=.git/packed-refs");
-    if let Ok(head) = std::fs::read_to_string(".git/HEAD")
-        && let Some(ref_path) = head.strip_prefix("ref: ")
+    // packed-refs (where refs live after `git pack-refs`). Only existing paths
+    // are emitted: cargo treats a missing one as always stale, which made every
+    // build of a tree without `.git` recompile (#24). git resolves the dirs
+    // because `.git` is a file in linked worktrees.
+    if let (Some(git_dir), Some(common_dir)) = (git_path("--git-dir"), git_path("--git-common-dir"))
     {
-        println!("cargo:rerun-if-changed=.git/{}", ref_path.trim());
+        let head_path = git_dir.join("HEAD");
+        rerun_if_exists(&head_path);
+        rerun_if_exists(&common_dir.join("packed-refs"));
+        if let Ok(head) = std::fs::read_to_string(&head_path)
+            && let Some(ref_path) = head.strip_prefix("ref: ")
+        {
+            rerun_if_exists(&common_dir.join(ref_path.trim()));
+        }
+    }
+}
+
+fn git_path(flag: &str) -> Option<std::path::PathBuf> {
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "--path-format=absolute", flag])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path = String::from_utf8(output.stdout).ok()?;
+    Some(std::path::PathBuf::from(path.trim()))
+}
+
+fn rerun_if_exists(path: &std::path::Path) {
+    if path.exists() {
+        println!("cargo:rerun-if-changed={}", path.display());
     }
 }

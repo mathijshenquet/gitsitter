@@ -103,7 +103,6 @@ pub struct TrackedRepo {
     pub in_sync: bool,
     pub backoff: BackoffState,
     pub branches: HashMap<String, BranchRuntimeState>,
-    pub notification_cooldowns: HashMap<String, Instant>,
 }
 
 /// Runtime state for a single branch, kept in memory only.
@@ -199,36 +198,11 @@ impl TrackedRepo {
             in_sync: false,
             backoff: BackoffState::new(),
             branches: HashMap::new(),
-            notification_cooldowns: HashMap::new(),
         }
-    }
-
-    /// Get the URL for the "origin" remote, or the first available remote URL.
-    #[allow(dead_code)]
-    fn primary_remote_url(&self) -> &str {
-        self.remote_urls
-            .get("origin")
-            .or_else(|| self.remote_urls.values().next())
-            .map(|s| s.as_str())
-            .unwrap_or("")
     }
 
     fn set_branch(&mut self, name: &str, state: BranchRuntimeState) {
         self.branches.insert(name.to_string(), state);
-    }
-
-    #[allow(dead_code)]
-    fn should_notify(&self, key: &str, cooldown: Duration) -> bool {
-        match self.notification_cooldowns.get(key) {
-            None => true,
-            Some(last) => last.elapsed() >= cooldown,
-        }
-    }
-
-    #[allow(dead_code)]
-    fn record_notification(&mut self, key: &str) {
-        self.notification_cooldowns
-            .insert(key.to_string(), Instant::now());
     }
 }
 
@@ -338,14 +312,14 @@ pub async fn run_daemon(paths: &Paths) -> Result<()> {
         crate::watcher::run(daemon_for_watcher, shutdown_rx_watcher).await;
     });
 
-    // 11c. Spawn update check task (checks every 24h, best-effort)
+    // 11c. Spawn update check task (best-effort). Polls at startup and hourly;
+    // `check_for_update` answers from its persisted state and only queries
+    // GitHub when that is older than 24h, so the network cadence is daily.
     let daemon_for_update = Arc::clone(&daemon);
     let mut shutdown_rx_update = shutdown_rx.clone();
     let update_task = tokio::spawn(async move {
-        // Check shortly after startup, then every 24h
+        // The first tick fires immediately, so the loop checks at startup.
         let mut interval = tokio::time::interval(Duration::from_secs(60 * 60));
-        // First tick is immediate — run the check soon after boot
-        interval.tick().await;
         loop {
             tokio::select! {
                 _ = interval.tick() => {
