@@ -28,8 +28,7 @@ const WATCH_FILES: &[&str] = &["HEAD"];
 pub async fn run(daemon: Arc<Daemon>, mut shutdown_rx: watch::Receiver<bool>) {
     let debounce = daemon
         .config
-        .read()
-        .await
+        .get()
         .global
         .watcher_debounce
         .unwrap_or(DEFAULT_DEBOUNCE);

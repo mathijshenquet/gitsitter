@@ -216,13 +216,30 @@ fn json_error(message: impl std::fmt::Display) -> Result<()> {
     bail!("{}", message)
 }
 
+/// How long to wait for the daemon's reply to a request that only reads or
+/// swaps in-memory state. `Sync` is exempt: it runs fetches and pushes.
+const DAEMON_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Send a request and receive a single response over a connected stream.
 async fn roundtrip<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     stream: &mut S,
     req: &Request,
 ) -> Result<Response> {
-    transport::send_request(stream, req).await?;
-    transport::recv_response(stream).await
+    let exchange = async {
+        transport::send_request(stream, req).await?;
+        transport::recv_response(stream).await
+    };
+    if matches!(req, Request::Sync { .. }) {
+        return exchange.await;
+    }
+    tokio::time::timeout(DAEMON_REPLY_TIMEOUT, exchange)
+        .await
+        .unwrap_or_else(|_| {
+            anyhow::bail!(
+                "daemon is not responding (no reply within {} s); restart it with `gitsitter daemon restart`",
+                DAEMON_REPLY_TIMEOUT.as_secs()
+            )
+        })
 }
 
 /// Resolve the remote target for enable/disable commands.
