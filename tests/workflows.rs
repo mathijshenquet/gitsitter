@@ -19,7 +19,7 @@ use std::time::Instant;
 use tokio::sync::{Notify, RwLock, watch};
 
 use gitsitter::config::UserConfig;
-use gitsitter::daemon::{self, Daemon, TrackedRepo};
+use gitsitter::daemon::{self, ConfigCell, Daemon, TrackedRepo};
 use gitsitter::forge::ForgeCache;
 use gitsitter::git_ops;
 use gitsitter::paths::Paths;
@@ -218,7 +218,7 @@ fn test_daemon(tmp: &Path, repo_id: &str, work_dir: &Path) -> Arc<Daemon> {
 
     Arc::new(Daemon {
         paths,
-        config: RwLock::new(UserConfig::default()),
+        config: ConfigCell::new(UserConfig::default()),
         start_time: Instant::now(),
         repos: RwLock::new(repos),
         sync_notify: Notify::new(),
