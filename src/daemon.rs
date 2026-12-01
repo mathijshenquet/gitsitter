@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -58,7 +58,7 @@ const MAX_BACKOFF_SECS: u64 = 3600;
 /// Shared daemon state, held behind an `Arc` so multiple tasks can access it.
 pub struct Daemon {
     pub paths: Paths,
-    pub config: RwLock<UserConfig>,
+    pub config: ConfigCell,
     pub start_time: Instant,
     pub repos: RwLock<HashMap<String, TrackedRepo>>,
     pub sync_notify: Notify,
@@ -66,6 +66,29 @@ pub struct Daemon {
     pub forge_cache: ForgeCache,
     /// Latest available version if newer than current, checked periodically.
     pub latest_version: RwLock<Option<String>>,
+}
+
+/// The current config, handed out as cheap immutable snapshots.
+///
+/// A plain (non-async) lock held only for the `Arc` clone or swap, so it is
+/// never held across an `.await` and cannot form a lock-order cycle with
+/// `Daemon::repos`. The tokio `RwLock` this replaces deadlocked the daemon (#29):
+/// a sync held `config.read()` across fetches and `repos` locks while a
+/// reload's queued `config.write()` stalled a status request that held `repos`.
+pub struct ConfigCell(std::sync::RwLock<Arc<UserConfig>>);
+
+impl ConfigCell {
+    pub fn new(config: UserConfig) -> Self {
+        Self(std::sync::RwLock::new(Arc::new(config)))
+    }
+
+    pub fn get(&self) -> Arc<UserConfig> {
+        Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn replace(&self, config: UserConfig) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(config);
+    }
 }
 
 /// In-memory tracking info for a single repo.
@@ -278,7 +301,7 @@ pub async fn run_daemon(paths: &Paths) -> Result<()> {
     // 7. Build shared state
     let daemon = Arc::new(Daemon {
         paths: paths.clone(),
-        config: RwLock::new(config),
+        config: ConfigCell::new(config),
         start_time: Instant::now(),
         repos: RwLock::new(repo_states),
         sync_notify: Notify::new(),
@@ -472,7 +495,7 @@ async fn handle_status(daemon: &SharedDaemon, repo_path: Option<String>) -> Resp
     let repo_id_str = repo_id.to_string_lossy().to_string();
 
     let repos = daemon.repos.read().await;
-    let config = daemon.config.read().await;
+    let config = daemon.config.get();
 
     match repos.get(&repo_id_str) {
         Some(tr) => {
@@ -487,7 +510,7 @@ async fn handle_status(daemon: &SharedDaemon, repo_path: Option<String>) -> Resp
 
 async fn handle_global_status(daemon: &SharedDaemon) -> Response {
     let repos = daemon.repos.read().await;
-    let config = daemon.config.read().await;
+    let config = daemon.config.get();
 
     let mut result = Vec::with_capacity(repos.len());
     for tr in repos.values() {
@@ -567,7 +590,7 @@ async fn handle_sync(daemon: &SharedDaemon, repo_path: Option<String>, all: bool
                 };
                 // Return full status + events after sync.
                 let repos = daemon.repos.read().await;
-                let config = daemon.config.read().await;
+                let config = daemon.config.get();
                 match repos.get(&repo_id_str) {
                     Some(tr) => {
                         let data = build_status_data(tr, &config);
@@ -647,6 +670,10 @@ async fn handle_reload_config(daemon: &SharedDaemon) -> Response {
 ///
 /// Called from: ReloadConfig RPC, PromptCheck, and the file watcher.
 pub(crate) async fn reload_config(daemon: &SharedDaemon) {
+    // Load and apply under the repos write lock so concurrent reloads (watcher,
+    // prompt hook, RPC) serialize: otherwise a reload that read the file first
+    // could publish its older config after a newer one.
+    let mut repos = daemon.repos.write().await;
     let new_config = match UserConfig::load(&daemon.paths) {
         Ok(c) => c,
         Err(e) => {
@@ -657,7 +684,6 @@ pub(crate) async fn reload_config(daemon: &SharedDaemon) {
 
     // Sync in-memory repos with new config
     {
-        let mut repos = daemon.repos.write().await;
         // Add new repos from config
         for (repo_path, repo_cfg) in &new_config.repos {
             if repo_cfg
@@ -701,8 +727,8 @@ pub(crate) async fn reload_config(daemon: &SharedDaemon) {
         }
     }
 
-    let mut config = daemon.config.write().await;
-    *config = new_config;
+    daemon.config.replace(new_config);
+    drop(repos);
     info!("config reloaded");
 }
 
@@ -816,7 +842,7 @@ async fn sync_loop(daemon: SharedDaemon, mut shutdown_rx: watch::Receiver<bool>)
         // Collect repos that are due for a sync
         let repos_to_sync = {
             let repos = daemon.repos.read().await;
-            let config = daemon.config.read().await;
+            let config = daemon.config.get();
             let mut due = Vec::new();
 
             for (repo_id, tracked) in repos.iter() {
@@ -923,7 +949,7 @@ async fn sync_repo_inner(daemon: &SharedDaemon, repo_id: &str) -> Result<Vec<Syn
     }
 
     // Load config and determine modes
-    let config = daemon.config.read().await;
+    let config = daemon.config.get();
 
     // Skip disabled repos
     if config.is_repo_disabled(repo_id) {
@@ -1037,13 +1063,6 @@ async fn sync_repo_inner(daemon: &SharedDaemon, repo_id: &str) -> Result<Vec<Syn
             }
         }
     }
-
-    // Config is only consulted for the disabled check and fetch filtering above.
-    // Release it before the branch loop so a concurrent `reload_config` (which
-    // takes the write lock) isn't blocked behind this repo's network I/O
-    // (fetch/push/gh) — tokio's RwLock is write-preferring, so a pending writer
-    // would otherwise stall every other repo's `config.read()` too.
-    drop(config);
 
     // Build a set of canonical branches per (remote, remote_ref) pair.
     // If multiple local branches track the same remote ref, the one whose

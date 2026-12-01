@@ -102,6 +102,8 @@ The flake exports a Home Manager module that manages the binary, config, shell i
 }
 ```
 
+The daemon's `PATH` holds git, ssh, coreutils, grep and sed (plus `gh` with GitHub integration). Auto-push runs your `pre-push` hooks; if they need more tools, add them with `services.gitsitter.extraPackages`.
+
 ### Without Nix
 
 ```sh

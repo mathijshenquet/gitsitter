@@ -8,8 +8,11 @@ let
   zshHook = builtins.readFile ../src/embed/zsh_hook.zsh;
   fishHook = builtins.readFile ../src/embed/fish_hook.fish;
   renderedSettings = cfg.settings;
-  daemonPathPackages = [ pkgs.git pkgs.openssh ]
-    ++ lib.optional cfg.githubIntegration.enable pkgs.gh;
+  # Auto-push runs the repo's pre-push hooks, which routinely call coreutils,
+  # grep and sed (#29).
+  daemonPathPackages = [ pkgs.git pkgs.openssh pkgs.coreutils pkgs.gnugrep pkgs.gnused ]
+    ++ lib.optional cfg.githubIntegration.enable pkgs.gh
+    ++ cfg.extraPackages;
   daemonPath = lib.makeBinPath daemonPathPackages;
   envVars = {
     GITSITTER_CONFIG_DIR = "${config.xdg.configHome}";
@@ -23,7 +26,7 @@ in
     package = lib.mkOption {
       type = lib.types.package;
       default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-      defaultText = lib.literalExpression "self.packages.${pkgs.system}.default";
+      defaultText = lib.literalExpression "self.packages.\${pkgs.stdenv.hostPlatform.system}.default";
       description = "The gitsitter package to install and run.";
     };
 
@@ -64,6 +67,16 @@ in
     };
 
     githubIntegration.enable = lib.mkEnableOption "GitHub integration (relaxed ownership via gh CLI)";
+
+    extraPackages = lib.mkOption {
+      type = lib.types.listOf lib.types.package;
+      default = [ ];
+      example = lib.literalExpression "[ pkgs.nodejs pkgs.python3 ]";
+      description = ''
+        Extra packages on the daemon's PATH, for git hooks (pre-push in
+        particular) that need more than git, ssh, coreutils, grep and sed.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
