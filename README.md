@@ -1,3 +1,5 @@
+<img src="icon.svg" width="96" alt="" align="right">
+
 # gitsitter
 
 A background daemon that keeps your local branches in sync with their tracking remotes.

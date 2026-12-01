@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <path id="cradle-crescent" fill="#E58519" d="M 14.6 10.2 A 4.8 4.8 0 0 1 21.4 16.6 C 15.3 25.0 15.8 36.6 23.6 43.8 C 31.2 50.8 42.4 50.6 50.2 44.2 A 4.8 4.8 0 0 1 56.2 51.6 C 44.4 61.2 26.0 60.2 14.4 49.2 C 2.8 38.2 2.8 20.6 14.6 10.2 Z"/>
+  <g id="git-branch" fill="#1D9C69" stroke="#1D9C69" stroke-width="6.4" stroke-linecap="round">
+    <line id="trunk" x1="32.0" y1="12.2" x2="32.0" y2="36.2"/>
+    <path id="remote-track" fill="none" d="M 32.0 34.0 C 32.0 24.2 48.0 27.2 48.0 17.4"/>
+    <circle id="commit-head" cx="32.0" cy="12.2" r="6.1" stroke="none"/>
+    <circle id="commit-base" cx="32.0" cy="36.2" r="6.1" stroke="none"/>
+    <circle id="commit-remote" cx="48.0" cy="17.4" r="6.1" stroke="none"/>
+  </g>
+</svg>
