@@ -135,7 +135,7 @@ async fn main() {
         }) => cli::handle_log(&paths, global, follow, path).await,
         Some(Commands::Sync { all }) => cli::handle_sync(&paths, all).await,
         Some(Commands::Register { path }) => cli::handle_register(&paths, path).await,
-        Some(Commands::SelfUpdate) => gitsitter::self_update::self_update().await,
+        Some(Commands::SelfUpdate) => gitsitter::self_update::self_update(&paths).await,
         Some(Commands::Install {
             component,
             shell_name,

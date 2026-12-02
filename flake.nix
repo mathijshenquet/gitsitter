@@ -25,7 +25,6 @@
         buildInputs = with pkgs; [
           openssl
           libgit2
-          sqlite
         ];
       };
     in
@@ -35,6 +34,20 @@
       in
       {
         packages.default = mkPackage pkgs;
+        devShells.default = pkgs.mkShell {
+          nativeBuildInputs = with pkgs; [
+            cargo
+            rustc
+            clippy
+            rustfmt
+            pkg-config
+            git
+          ];
+          buildInputs = with pkgs; [
+            openssl
+            libgit2
+          ];
+        };
       }) // {
         homeManagerModules.default = import ./nix/home-manager-module.nix { inherit self; };
       };

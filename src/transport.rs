@@ -112,6 +112,9 @@ pub struct BranchStatusData {
     pub status: BranchState,
     /// e.g. "pulled 2m ago", "pushed 45s ago"
     pub last_action: Option<String>,
+    /// Detailed error message when `status` is `BranchState::Failed(_)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -132,6 +132,26 @@ trap 'rm -rf "$tmpdir"' EXIT
 
 info "Downloading ${url}..."
 download "$url" "${tmpdir}/${archive}"
+
+# Verify SHA-256 checksum against the release's SHA256SUMS
+checksums_url="${BASE_URL}/download/${VERSION}/SHA256SUMS"
+info "Verifying checksum..."
+download "$checksums_url" "${tmpdir}/SHA256SUMS"
+expected_hash="$(grep " ${archive}\$" "${tmpdir}/SHA256SUMS" | awk '{print $1}')"
+if [ -z "$expected_hash" ]; then
+  error "could not find checksum for ${archive} in SHA256SUMS"
+fi
+if command -v sha256sum > /dev/null 2>&1; then
+  actual_hash="$(sha256sum "${tmpdir}/${archive}" | awk '{print $1}')"
+elif command -v shasum > /dev/null 2>&1; then
+  actual_hash="$(shasum -a 256 "${tmpdir}/${archive}" | awk '{print $1}')"
+else
+  error "need 'sha256sum' or 'shasum' to verify download integrity"
+fi
+if [ "$actual_hash" != "$expected_hash" ]; then
+  error "checksum mismatch for ${archive} (expected ${expected_hash}, got ${actual_hash})"
+fi
+
 tar xzf "${tmpdir}/${archive}" -C "$tmpdir"
 
 # Install binary

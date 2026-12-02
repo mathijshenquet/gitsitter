@@ -54,7 +54,6 @@ pub enum HistoryRewrite {
 pub struct WorktreeInfo {
     pub path: String,
     pub head_branch: Option<String>,
-    pub is_clean: bool,
 }
 
 #[derive(Debug)]
@@ -113,28 +112,6 @@ pub fn get_display_path(repo_id: &Path) -> Result<PathBuf> {
     }
 }
 
-/// Get the primary remote URL for a repo (usually "origin").
-pub fn get_remote_url(repo_id: &Path) -> Result<Option<String>> {
-    let repo = git2::Repository::open(repo_id)
-        .with_context(|| format!("failed to open repo at {}", repo_id.display()))?;
-    let remote = match repo.find_remote("origin") {
-        Ok(r) => r,
-        Err(_) => {
-            // No "origin" remote — try to find any remote.
-            let remotes = repo.remotes()?;
-            if remotes.is_empty() {
-                return Ok(None);
-            }
-            let name = remotes.get(0).unwrap_or("origin");
-            match repo.find_remote(name) {
-                Ok(r) => r,
-                Err(_) => return Ok(None),
-            }
-        }
-    };
-    Ok(remote.url().map(|s| s.to_string()))
-}
-
 /// Get a map of remote_name -> URL for all remotes in a repo.
 pub fn get_all_remote_urls(repo_id: &Path) -> Result<HashMap<String, String>> {
     let repo = git2::Repository::open(repo_id)
@@ -162,6 +139,7 @@ pub fn list_branches(repo_id: &Path) -> Result<Vec<RepoBranch>> {
         .as_ref()
         .and_then(|r| r.shorthand().map(|s| s.to_string()));
 
+    let cfg = repo.config().ok();
     let mut branches = Vec::new();
     for entry in repo.branches(Some(git2::BranchType::Local))? {
         let (branch, _btype) = entry?;
@@ -187,7 +165,6 @@ pub fn list_branches(repo_id: &Path) -> Result<Vec<RepoBranch>> {
         };
 
         // Read branch.<name>.remote from git config, default to "origin".
-        let cfg = repo.config().ok();
         let remote = cfg
             .as_ref()
             .and_then(|c| c.get_string(&format!("branch.{}.remote", name)).ok())
@@ -365,11 +342,9 @@ pub fn list_worktrees(repo_id: &Path) -> Result<Vec<WorktreeInfo>> {
                 None
             }
         });
-        let is_clean = !is_worktree_dirty(workdir).unwrap_or(true);
         result.push(WorktreeInfo {
             path: workdir.to_string_lossy().to_string(),
             head_branch,
-            is_clean,
         });
     }
 
@@ -396,11 +371,9 @@ pub fn list_worktrees(repo_id: &Path) -> Result<Vec<WorktreeInfo>> {
                 None
             }
         });
-        let is_clean = !is_worktree_dirty(wt_path).unwrap_or(true);
         result.push(WorktreeInfo {
             path: wt_path.to_string_lossy().to_string(),
             head_branch,
-            is_clean,
         });
     }
 
@@ -423,7 +396,9 @@ pub fn is_operation_in_progress(git_dir: &Path) -> bool {
         "rebase-apply",
         "MERGE_HEAD",
         "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
         "BISECT_LOG",
+        "sequencer",
     ];
     for name in &checks {
         let p = git_dir.join(name);
@@ -441,6 +416,16 @@ pub fn is_worktree_operation_in_progress(worktree_path: &Path) -> bool {
         Ok(repo) => is_operation_in_progress(repo.path()),
         Err(_) => true,
     }
+}
+
+/// Check whether `worktree_path` currently has `branch_name` checked out as `HEAD`.
+pub fn is_worktree_on_branch(worktree_path: &Path, branch_name: &str) -> bool {
+    let Ok(repo) = git2::Repository::open(worktree_path) else {
+        return false;
+    };
+    repo.head()
+        .ok()
+        .is_some_and(|head| head.is_branch() && head.shorthand() == Some(branch_name))
 }
 
 /// Check if a worktree has any staged or unstaged changes to tracked files.
@@ -462,16 +447,21 @@ pub fn is_worktree_dirty(worktree_path: &Path) -> Result<bool> {
     Ok(!statuses.is_empty())
 }
 
+/// Build a map of branch_name -> worktree_path from an already-fetched list of worktrees.
+pub fn branch_occupancy_from(worktrees: &[WorktreeInfo]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for wt in worktrees {
+        if let Some(branch) = &wt.head_branch {
+            map.insert(branch.clone(), wt.path.clone());
+        }
+    }
+    map
+}
+
 /// Build a map of branch_name -> worktree_path for all checked-out branches.
 pub fn branch_occupancy(repo_id: &Path) -> Result<HashMap<String, String>> {
     let worktrees = list_worktrees(repo_id)?;
-    let mut map = HashMap::new();
-    for wt in worktrees {
-        if let Some(branch) = wt.head_branch {
-            map.insert(branch, wt.path);
-        }
-    }
-    Ok(map)
+    Ok(branch_occupancy_from(&worktrees))
 }
 
 // ---------------------------------------------------------------------------
@@ -516,52 +506,6 @@ pub async fn git_fetch(
     Ok(())
 }
 
-/// Stash uncommitted changes.
-/// Returns Ok(true) if something was stashed, Ok(false) if nothing to stash.
-pub async fn git_stash(
-    worktree_path: &Path,
-    git_path: Option<&str>,
-    timeout_secs: u64,
-) -> Result<bool> {
-    let mut cmd = git_command(worktree_path, git_path);
-    cmd.arg("stash")
-        .arg("push")
-        .arg("-m")
-        .arg("gitsitter: auto-stash for sync");
-
-    let output = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), cmd.output())
-        .await
-        .with_context(|| format!("git stash timed out after {}s", timeout_secs))?
-        .context("failed to spawn git stash")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("git stash failed: {}", stderr.trim());
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    // "No local changes to save" means nothing was stashed
-    Ok(!stdout.contains("No local changes"))
-}
-
-/// Pop the most recent stash entry.
-/// Returns Ok(true) if pop succeeded cleanly, Ok(false) if there were conflicts.
-pub async fn git_stash_pop(
-    worktree_path: &Path,
-    git_path: Option<&str>,
-    timeout_secs: u64,
-) -> Result<bool> {
-    let mut cmd = git_command(worktree_path, git_path);
-    cmd.arg("stash").arg("pop");
-
-    let output = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), cmd.output())
-        .await
-        .with_context(|| format!("git stash pop timed out after {}s", timeout_secs))?
-        .context("failed to spawn git stash pop")?;
-
-    Ok(output.status.success())
-}
-
 /// Fast-forward merge the current branch.
 pub async fn git_ff_merge(
     worktree_path: &Path,
@@ -594,8 +538,8 @@ pub async fn git_push(
     timeout_secs: u64,
 ) -> Result<PushResult> {
     let mut cmd = git_command(repo_path, git_path);
-    let refspec = format!("{}:{}", local_branch, remote_ref);
-    cmd.arg("push").arg(remote).arg(&refspec);
+    let refspec = format!("refs/heads/{}:refs/heads/{}", local_branch, remote_ref);
+    cmd.arg("push").arg("--").arg(remote).arg(&refspec);
 
     let output = match tokio::time::timeout(
         std::time::Duration::from_secs(timeout_secs),
@@ -730,6 +674,7 @@ pub fn is_branch_owned_by_user(repo_id: &Path, branch_name: &str) -> Result<bool
 pub async fn is_branch_owned_by_user_with_forge(
     repo_id: &Path,
     branch_name: &str,
+    remote_ref: &str,
     remote_url: Option<&str>,
     forge_cache: &crate::forge::ForgeCache,
 ) -> Result<bool> {
@@ -750,9 +695,9 @@ pub async fn is_branch_owned_by_user_with_forge(
         }
     }
 
-    // 3. Check PR ownership
+    // 3. Check PR ownership (against the remote branch name)
     if let Some(ref gh_repo) = gh_repo
-        && forge_cache.user_owns_pr(gh_repo, branch_name).await
+        && forge_cache.user_owns_pr(gh_repo, remote_ref).await
     {
         return Ok(true);
     }
@@ -793,6 +738,7 @@ pub async fn git_update_ref(
     new_oid: &str,
     old_oid: &str,
     git_path: Option<&str>,
+    timeout_secs: u64,
 ) -> Result<()> {
     let mut cmd = git_command(repo_path, git_path);
     cmd.arg("update-ref")
@@ -800,9 +746,9 @@ pub async fn git_update_ref(
         .arg(new_oid)
         .arg(old_oid);
 
-    let output = cmd
-        .output()
+    let output = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), cmd.output())
         .await
+        .with_context(|| format!("git update-ref timed out after {}s", timeout_secs))?
         .context("failed to spawn git update-ref")?;
 
     if !output.status.success() {

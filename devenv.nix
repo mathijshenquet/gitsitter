@@ -5,7 +5,6 @@
     pkg-config
     openssl
     libgit2
-    sqlite
     cargo-edit
   ];
 

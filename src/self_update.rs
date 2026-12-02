@@ -3,11 +3,13 @@
 //! Uses GitHub Releases API to find the latest version, downloads the
 //! platform-appropriate tarball, and replaces the binary via `self-replace`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+
+use crate::paths::Paths;
 
 const REPO: &str = "mathijshenquet/gitsitter";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -18,14 +20,12 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60); // 24h
 // ---------------------------------------------------------------------------
 
 /// Path to the file that caches the latest known version + last check time.
-pub fn update_state_path() -> std::path::PathBuf {
-    let state_dir = std::env::var_os("GITSITTER_STATE_DIR")
-        .map(std::path::PathBuf::from)
-        .or_else(dirs::state_dir)
-        .or_else(dirs::data_local_dir)
-        .expect("cannot determine state directory")
-        .join("gitsitter");
-    state_dir.join("update_check.json")
+pub fn update_state_path(paths: &Paths) -> PathBuf {
+    paths
+        .daemon_log
+        .parent()
+        .expect("daemon_log has parent dir")
+        .join("update_check.json")
 }
 
 #[derive(Debug, Clone, serde::Serialize, Deserialize)]
@@ -60,8 +60,8 @@ impl UpdateState {
 
 /// Returns the latest version string if it is newer than the current version,
 /// or None if we're up to date or can't determine.
-pub fn cached_update_available() -> Option<String> {
-    let state = UpdateState::load(&update_state_path())?;
+pub fn cached_update_available(paths: &Paths) -> Option<String> {
+    let state = UpdateState::load(&update_state_path(paths))?;
     if is_newer(&state.latest_version, CURRENT_VERSION) {
         Some(state.latest_version)
     } else {
@@ -71,8 +71,8 @@ pub fn cached_update_available() -> Option<String> {
 
 /// Check GitHub for the latest release. Called by the daemon periodically.
 /// Returns Ok(Some(version)) if a newer version exists.
-pub async fn check_for_update() -> Result<Option<String>> {
-    let state_path = update_state_path();
+pub async fn check_for_update(paths: &Paths) -> Result<Option<String>> {
+    let state_path = update_state_path(paths);
 
     // Don't check if we recently checked
     if let Some(state) = UpdateState::load(&state_path)
@@ -110,7 +110,7 @@ pub async fn check_for_update() -> Result<Option<String>> {
 // ---------------------------------------------------------------------------
 
 /// Perform the self-update: download latest release and replace the binary.
-pub async fn self_update() -> Result<()> {
+pub async fn self_update(paths: &Paths) -> Result<()> {
     // Skip if installed via nix
     if is_nix_managed() {
         bail!("gitsitter is managed by Nix — update via your flake instead");
@@ -130,12 +130,16 @@ pub async fn self_update() -> Result<()> {
     let target = detect_target()?;
     let archive_name = format!("gitsitter-{target}.tar.gz");
     let url = format!("https://github.com/{REPO}/releases/download/{latest}/{archive_name}");
+    let checksums_url = format!("https://github.com/{REPO}/releases/download/{latest}/SHA256SUMS");
 
     // Download to temp dir
     let tmpdir = tempfile::tempdir().context("failed to create temp dir")?;
     let archive_path = tmpdir.path().join(&archive_name);
+    let checksums_path = tmpdir.path().join("SHA256SUMS");
 
     download_file(&url, &archive_path).await?;
+    download_file(&checksums_url, &checksums_path).await?;
+    verify_archive_checksum(&archive_path, &archive_name, &checksums_path)?;
 
     // Extract
     let binary_path = tmpdir.path().join("gitsitter");
@@ -157,7 +161,7 @@ pub async fn self_update() -> Result<()> {
         latest_version: latest.clone(),
         checked_at: now,
     }
-    .save(&update_state_path());
+    .save(&update_state_path(paths));
 
     println!("Updated to {latest}");
     println!("Run 'gitsitter install' to update the daemon service if needed.");
@@ -216,6 +220,70 @@ async fn download_file(url: &str, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+fn verify_archive_checksum(
+    archive_path: &Path,
+    archive_name: &str,
+    checksums_path: &Path,
+) -> Result<()> {
+    let manifest = std::fs::read_to_string(checksums_path).context("failed to read SHA256SUMS")?;
+    let expected = parse_checksum_for(&manifest, archive_name)
+        .with_context(|| format!("checksum for '{archive_name}' not found in SHA256SUMS"))?;
+    let actual = compute_sha256(archive_path)?;
+    if !actual.eq_ignore_ascii_case(&expected) {
+        bail!("checksum mismatch for {archive_name}: expected {expected}, got {actual}");
+    }
+    Ok(())
+}
+
+fn parse_checksum_for(manifest: &str, filename: &str) -> Option<String> {
+    for line in manifest.lines() {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        if name == filename {
+            return Some(hash.to_string());
+        }
+    }
+    None
+}
+
+fn compute_sha256(path: &Path) -> Result<String> {
+    let try_cmd = |program: &str, args: &[&str]| -> Option<Result<String>> {
+        let output = match std::process::Command::new(program)
+            .args(args)
+            .arg(path)
+            .output()
+        {
+            Ok(o) => o,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => return Some(Err(e.into())),
+        };
+        if !output.status.success() {
+            return Some(Err(anyhow::anyhow!(
+                "{program} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let hash = stdout.split_whitespace().next().unwrap_or("").to_string();
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(Err(anyhow::anyhow!(
+                "unexpected {program} output: {}",
+                stdout.trim()
+            )));
+        }
+        Some(Ok(hash))
+    };
+
+    if let Some(res) = try_cmd("sha256sum", &[]) {
+        return res;
+    }
+    if let Some(res) = try_cmd("shasum", &["-a", "256"]) {
+        return res;
+    }
+    bail!("neither 'sha256sum' nor 'shasum' found to verify release checksum")
+}
+
 fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<()> {
     let status = std::process::Command::new("tar")
         .args([
@@ -252,16 +320,22 @@ fn detect_target() -> Result<String> {
     Ok(format!("{arch}-{os}"))
 }
 
-/// Compare semver-ish version strings. Returns true if `latest` is newer than `current`.
+/// Compare semver-ish version strings (including optional `-pre` suffixes like
+/// `v0.3.0-rc.1`). Returns true if `latest` is newer than `current`.
 fn is_newer(latest: &str, current: &str) -> bool {
-    let parse = |v: &str| -> Option<(u64, u64, u64)> {
+    fn parse(v: &str) -> Option<(u64, u64, u64, bool, &str)> {
         let v = v.strip_prefix('v').unwrap_or(v);
-        let mut parts = v.splitn(3, '.');
+        let (core, pre) = match v.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (v, None),
+        };
+        let mut parts = core.splitn(3, '.');
         let major = parts.next()?.parse().ok()?;
         let minor = parts.next()?.parse().ok()?;
         let patch = parts.next()?.parse().ok()?;
-        Some((major, minor, patch))
-    };
+        // Stable releases (`is_stable = true`) sort higher than prereleases of the same version.
+        Some((major, minor, patch, pre.is_none(), pre.unwrap_or("")))
+    }
     match (parse(latest), parse(current)) {
         (Some(l), Some(c)) => l > c,
         _ => false,
@@ -289,6 +363,10 @@ mod tests {
         assert!(is_newer("v0.2.0", "0.1.0"));
         assert!(is_newer("v1.0.0", "0.9.9"));
         assert!(is_newer("0.1.1", "0.1.0"));
+        assert!(is_newer("v0.3.0-rc.1", "0.2.4"));
+        assert!(is_newer("v0.3.0", "0.3.0-rc.1"));
+        assert!(is_newer("v0.3.0-rc.2", "0.3.0-rc.1"));
+        assert!(!is_newer("v0.3.0-rc.1", "0.3.0"));
         assert!(!is_newer("0.1.0", "0.1.0"));
         assert!(!is_newer("0.0.9", "0.1.0"));
         assert!(!is_newer("v0.1.0", "0.1.0"));
@@ -298,5 +376,22 @@ mod tests {
     fn test_is_nix_managed() {
         // current_exe in tests won't be in /nix/store
         assert!(!is_nix_managed());
+    }
+
+    #[test]
+    fn test_parse_checksum_for() {
+        let manifest = "\
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  gitsitter-x86_64-unknown-linux-gnu.tar.gz
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *gitsitter-aarch64-apple-darwin.tar.gz
+";
+        assert_eq!(
+            parse_checksum_for(manifest, "gitsitter-x86_64-unknown-linux-gnu.tar.gz").as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(
+            parse_checksum_for(manifest, "gitsitter-aarch64-apple-darwin.tar.gz").as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        assert!(parse_checksum_for(manifest, "missing.tar.gz").is_none());
     }
 }

@@ -93,8 +93,12 @@ The flake exports a Home Manager module that manages the binary, config, shell i
             shellIntegration.fish = true;
             shellIntegration.bash = true;
             githubIntegration.enable = true;
+            trustedHosts = [
+              "github.com"
+              "git.corp.internal"
+            ];
             settings = {
-              trusted_hosts."git.corp.internal" = true;
+              refresh_interval = "60s";
             };
           };
         })
@@ -133,20 +137,25 @@ curl -fsSL https://raw.githubusercontent.com/mathijshenquet/gitsitter/main/insta
 
 Running `gitsitter install` again updates everything in place.
 
-gitsitter can be configured by the file: `~/.config/gitsitter/config.toml`
+gitsitter stores its configuration in `~/.config/gitsitter/`:
+
+- `config.toml` — global settings (flat top-level keys)
+- `repos.toml` — per-repo registration and overrides (managed by CLI / shell hook)
+- `trusted_hosts` — one trusted remote hostname per line (managed via `gitsitter trust` / `untrust`)
+
+Example `~/.config/gitsitter/config.toml`:
 
 ```toml
-[global]
 refresh_interval = "60s"
 colors = true
 emoji = true
 notification_cooldown = "5m"
+```
 
-[trusted_hosts]
-"git.corp.internal" = true
+Example `~/.config/gitsitter/repos.toml`:
 
-# Per-repo overrides (optional)
-[repos."/home/user/projects/my-app"]
+```toml
+["/home/user/projects/my-app/.git"]
 refresh_interval = "30s"
 # disabled = true          # disable the whole repo
 # disabled = ["upstream"]  # disable specific remotes
@@ -154,7 +163,7 @@ refresh_interval = "30s"
 
 ### Trusted hosts
 
-The daemon never contacts untrusted hosts. Built-in trusted: `github.com`, `gitlab.com`, `codeberg.org`, `bitbucket.org`, `sr.ht`. Add your own in `[trusted_hosts]` or via `gitsitter trust <host>`.
+The daemon never contacts untrusted hosts. No remote hosts are trusted by default (only local `file://` remotes are trusted automatically). Trust hosts via `gitsitter trust <host>`, by adding them to `~/.config/gitsitter/trusted_hosts` (one per line), or via `services.gitsitter.trustedHosts` in Home Manager.
 
 ### In-repo config
 
@@ -252,7 +261,9 @@ Per repo, per refresh interval:
 ### File layout
 
 ```
-~/.config/gitsitter/config.toml          # user configuration
+~/.config/gitsitter/config.toml          # global settings
+~/.config/gitsitter/repos.toml           # tracked repos and per-repo overrides
+~/.config/gitsitter/trusted_hosts        # trusted remote hosts (one per line)
 ~/.local/state/gitsitter/daemon.log      # daemon log
 ~/.local/state/gitsitter/daemon.pid      # PID file
 $XDG_RUNTIME_DIR/gitsitter.sock          # Unix domain socket (Linux/macOS)

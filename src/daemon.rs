@@ -7,13 +7,13 @@
 //! All runtime state lives in memory. Config.toml is the source of truth for
 //! which repos are tracked. No SQLite database is used.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use tokio::sync::{Notify, RwLock, watch};
+use tokio::sync::{Mutex, Notify, RwLock, Semaphore, watch};
 use tracing::{error, info, warn};
 
 /// Log macros that prefix messages with the canonical repo path (the .git dir).
@@ -50,6 +50,9 @@ const INITIAL_BACKOFF_SECS: u64 = 30;
 
 /// Maximum backoff duration (1 hour).
 const MAX_BACKOFF_SECS: u64 = 3600;
+
+/// Maximum number of repositories synced concurrently by the background loop.
+const MAX_CONCURRENT_SYNCS: usize = 4;
 
 // ---------------------------------------------------------------------------
 // Daemon state
@@ -97,10 +100,12 @@ pub struct TrackedRepo {
     pub display_path: String,
     /// Map of remote_name -> URL for all git remotes.
     pub remote_urls: HashMap<String, String>,
+    /// Cached `.gitsitter.toml` settings (refreshed on startup, reload, and sync).
+    pub in_repo_config: Option<InRepoConfig>,
     pub last_sync: Option<Instant>,
     pub last_sync_wall: Option<String>,
     pub sync_reason: Option<String>,
-    pub in_sync: bool,
+    pub sync_lock: Arc<Mutex<()>>,
     pub backoff: BackoffState,
     pub branches: HashMap<String, BranchRuntimeState>,
 }
@@ -109,6 +114,7 @@ pub struct TrackedRepo {
 #[derive(Debug, Clone)]
 pub struct BranchRuntimeState {
     pub state: BranchState,
+    pub upstream: Option<String>,
     pub last_pull_at: Option<String>,
     pub last_push_at: Option<String>,
     pub local_oid: Option<String>,
@@ -188,17 +194,24 @@ impl TrackedRepo {
         display_path: String,
         remote_urls: HashMap<String, String>,
     ) -> Self {
+        let in_repo_config = InRepoConfig::load(Path::new(&display_path)).ok().flatten();
         Self {
             repo_id,
             display_path,
             remote_urls,
+            in_repo_config,
             last_sync: None,
             last_sync_wall: None,
             sync_reason: None,
-            in_sync: false,
+            sync_lock: Arc::new(Mutex::new(())),
             backoff: BackoffState::new(),
             branches: HashMap::new(),
         }
+    }
+
+    /// True if a sync cycle is currently executing for this repo.
+    pub fn is_in_sync(&self) -> bool {
+        self.sync_lock.try_lock().is_err()
     }
 
     fn set_branch(&mut self, name: &str, state: BranchRuntimeState) {
@@ -214,6 +227,16 @@ impl TrackedRepo {
 pub async fn run_daemon(paths: &Paths) -> Result<()> {
     // 1. Ensure directories exist
     paths.ensure_dirs()?;
+
+    // 1b. Single-instance guard: acquire an exclusive non-blocking process lock
+    // held through shutdown cleanup so concurrent starts cannot race on bind/unlink.
+    let _daemon_lock = acquire_daemon_lock(&paths.daemon_pid)?;
+    if transport::is_daemon_running(&paths.socket_path) {
+        anyhow::bail!(
+            "gitsitter daemon is already running (active endpoint at {})",
+            paths.socket_path.display()
+        );
+    }
 
     // 2. Write PID file
     let pid = std::process::id();
@@ -281,7 +304,7 @@ pub async fn run_daemon(paths: &Paths) -> Result<()> {
         sync_notify: Notify::new(),
         shutdown_tx,
         forge_cache: ForgeCache::new(),
-        latest_version: RwLock::new(crate::self_update::cached_update_available()),
+        latest_version: RwLock::new(crate::self_update::cached_update_available(paths)),
     });
 
     // 8. Remove stale endpoint if it exists
@@ -323,7 +346,7 @@ pub async fn run_daemon(paths: &Paths) -> Result<()> {
         loop {
             tokio::select! {
                 _ = interval.tick() => {
-                    match crate::self_update::check_for_update().await {
+                    match crate::self_update::check_for_update(&daemon_for_update.paths).await {
                         Ok(Some(v)) => {
                             info!("update available: {v}");
                             *daemon_for_update.latest_version.write().await = Some(v);
@@ -360,9 +383,10 @@ pub async fn run_daemon(paths: &Paths) -> Result<()> {
     })
     .await;
 
-    // 14. Cleanup: remove endpoint and PID file
+    // 14. Cleanup: remove endpoint and PID file before releasing the process lock
     transport::cleanup_endpoint(&paths.socket_path);
     let _ = std::fs::remove_file(&paths.daemon_pid);
+    drop(_daemon_lock);
 
     info!("daemon stopped cleanly");
     Ok(())
@@ -489,11 +513,8 @@ async fn handle_global_status(daemon: &SharedDaemon) -> Response {
     let mut result = Vec::with_capacity(repos.len());
     for tr in repos.values() {
         let total = tr.branches.len();
-        let synced = tr
-            .branches
-            .values()
-            .filter(|b| b.state == BranchState::Synced)
-            .count();
+        let synced = tr.branches.values().filter(|b| b.state.is_synced()).count();
+        let attention = total - synced;
         let diverged = tr
             .branches
             .values()
@@ -508,8 +529,10 @@ async fn handle_global_status(daemon: &SharedDaemon) -> Response {
         let disabled = config.is_repo_disabled(&tr.repo_id);
         let status_summary = if disabled {
             "disabled".to_string()
-        } else if diverged > 0 {
+        } else if attention > 0 && attention == diverged {
             format!("{}/{} diverged", diverged, total)
+        } else if attention > 0 {
+            format!("{}/{} need attention", attention, total)
         } else {
             format!("{} synced", synced)
         };
@@ -521,6 +544,7 @@ async fn handle_global_status(daemon: &SharedDaemon) -> Response {
         });
     }
 
+    result.sort_by(|a, b| a.display_path.cmp(&b.display_path));
     Response::GlobalStatus { repos: result }
 }
 
@@ -615,6 +639,14 @@ async fn handle_prompt_check(daemon: &SharedDaemon, repo_path: &str) -> Response
     };
 
     if !already_tracked {
+        // Don't auto-register or rewrite repos.toml on every prompt for a repo
+        // that the user explicitly disabled.
+        if daemon.config.get().is_repo_disabled(&repo_id_str) {
+            return Response::Error {
+                message: format!("repo is disabled: {}", repo_path),
+            };
+        }
+
         // Write to repos.toml under lock and reload
         let id = repo_id_str.clone();
         if let Err(e) = UserConfig::update_repo(&daemon.paths, &id, |_| {}) {
@@ -667,25 +699,21 @@ pub(crate) async fn reload_config(daemon: &SharedDaemon) {
             {
                 continue;
             }
-            let repo_id_path = PathBuf::from(repo_path);
-            if let Some(tr) = repos.get_mut(repo_path) {
-                // Refresh remote URLs for existing tracked repos
-                let fresh_urls = git_ops::get_all_remote_urls(&repo_id_path).unwrap_or_default();
-                if fresh_urls != tr.remote_urls {
-                    repo_info!(repo_path, "remote URLs changed, refreshing");
-                    tr.remote_urls = fresh_urls;
-                }
-            } else {
-                let display_path = git_ops::get_display_path(&repo_id_path)
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|_| repo_path.clone());
-                let remote_urls = git_ops::get_all_remote_urls(&repo_id_path).unwrap_or_default();
-                repos.insert(
-                    repo_path.clone(),
-                    TrackedRepo::new(repo_path.clone(), display_path, remote_urls),
-                );
-                repo_info!(repo_path, "tracking new repo");
+            if repos.contains_key(repo_path) {
+                // Existing tracked repo: remote URLs and `.gitsitter.toml` are
+                // refreshed during sync cycles, so avoid blocking under the write lock.
+                continue;
             }
+            let repo_id_path = PathBuf::from(repo_path);
+            let display_path = git_ops::get_display_path(&repo_id_path)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| repo_path.clone());
+            let remote_urls = git_ops::get_all_remote_urls(&repo_id_path).unwrap_or_default();
+            repos.insert(
+                repo_path.clone(),
+                TrackedRepo::new(repo_path.clone(), display_path, remote_urls),
+            );
+            repo_info!(repo_path, "tracking new repo");
         }
         // Remove repos no longer in config
         let to_remove: Vec<String> = repos
@@ -731,8 +759,6 @@ async fn handle_shutdown(daemon: &SharedDaemon) -> Response {
 // ---------------------------------------------------------------------------
 
 fn build_status_data(tr: &TrackedRepo, config: &UserConfig) -> StatusData {
-    let repo_id_path = PathBuf::from(&tr.repo_id);
-
     // Collect untrusted and disabled remote names for status warnings
     let mut untrusted_remotes = Vec::new();
     let mut untrusted_hosts = Vec::new();
@@ -750,28 +776,26 @@ fn build_status_data(tr: &TrackedRepo, config: &UserConfig) -> StatusData {
             disabled_remotes.push(remote_name.clone());
         }
     }
+    untrusted_remotes.sort();
+    untrusted_hosts.sort();
+    disabled_remotes.sort();
 
-    // Look up upstream names from git2
-    let git_branches = git_ops::list_branches(&repo_id_path).unwrap_or_default();
-    let upstream_map: HashMap<&str, &str> = git_branches
-        .iter()
-        .filter_map(|b| b.upstream_name.as_deref().map(|u| (b.name.as_str(), u)))
-        .collect();
-
-    let branches = tr
+    let mut branches: Vec<BranchStatusData> = tr
         .branches
         .iter()
         .map(|(name, bs)| BranchStatusData {
             name: name.clone(),
-            upstream: upstream_map.get(name.as_str()).map(|s| s.to_string()),
+            upstream: bs.upstream.clone(),
             status: bs.state.clone(),
-            last_action: bs
-                .last_pull_at
-                .as_ref()
-                .or(bs.last_push_at.as_ref())
-                .cloned(),
+            last_action: format_last_action(bs.last_pull_at.as_deref(), bs.last_push_at.as_deref()),
+            error_message: if matches!(bs.state, BranchState::Failed(_)) {
+                bs.error_message.clone()
+            } else {
+                None
+            },
         })
         .collect();
+    branches.sort_by(|a, b| a.name.cmp(&b.name));
 
     StatusData {
         repo_id: tr.repo_id.clone(),
@@ -793,6 +817,8 @@ fn build_status_data(tr: &TrackedRepo, config: &UserConfig) -> StatusData {
 async fn sync_loop(daemon: SharedDaemon, mut shutdown_rx: watch::Receiver<bool>) {
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_SYNCS));
+    let mut in_flight: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
 
     loop {
         tokio::select! {
@@ -800,27 +826,34 @@ async fn sync_loop(daemon: SharedDaemon, mut shutdown_rx: watch::Receiver<bool>)
             _ = daemon.sync_notify.notified() => {
                 // Immediate sync requested
             }
+            Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {
+                // A background worker finished; pick up any remaining due repos immediately.
+            }
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
-                    info!("sync loop shutting down");
-                    return;
+                    break;
                 }
             }
         }
 
+        // Reap any other completed worker handles.
+        while in_flight.try_join_next().is_some() {}
+
         // Check shutdown
         if *shutdown_rx.borrow() {
-            return;
+            break;
         }
 
-        // Collect repos that are due for a sync
-        let repos_to_sync = {
+        // Collect repos that are due for a sync (purely in-memory under read lock),
+        // ordered least-recently-synced first (never-synced highest priority) so
+        // busy repos cannot starve other repos across ticks.
+        let repos_to_sync: Vec<(String, Arc<Mutex<()>>)> = {
             let repos = daemon.repos.read().await;
             let config = daemon.config.get();
-            let mut due = Vec::new();
+            let mut due: Vec<(Option<Instant>, String, Arc<Mutex<()>>)> = Vec::new();
 
             for (repo_id, tracked) in repos.iter() {
-                if tracked.in_sync {
+                if tracked.is_in_sync() {
                     continue;
                 }
 
@@ -829,17 +862,8 @@ async fn sync_loop(daemon: SharedDaemon, mut shutdown_rx: watch::Receiver<bool>)
                     continue;
                 }
 
-                let in_repo_config = InRepoConfig::load(Path::new(&tracked.display_path))
-                    .unwrap_or_else(|e| {
-                        repo_warn!(
-                            repo_log_label(repo_id),
-                            "failed to load .gitsitter.toml: {:#}",
-                            e
-                        );
-                        None
-                    });
                 let refresh_interval =
-                    config.effective_refresh_interval(repo_id, in_repo_config.as_ref());
+                    config.effective_refresh_interval(repo_id, tracked.in_repo_config.as_ref());
 
                 // sync_reason is set by CLI sync / watcher to bypass the timer
                 let is_due = if tracked.sync_reason.is_some() {
@@ -852,17 +876,50 @@ async fn sync_loop(daemon: SharedDaemon, mut shutdown_rx: watch::Receiver<bool>)
                 };
 
                 if is_due {
-                    due.push(repo_id.clone());
+                    due.push((
+                        tracked.last_sync,
+                        repo_id.clone(),
+                        Arc::clone(&tracked.sync_lock),
+                    ));
                 }
             }
-            due
+            due.sort_by_key(|(last_sync, _, _)| *last_sync);
+            due.into_iter().map(|(_, id, lock)| (id, lock)).collect()
         };
 
-        // Sync each due repo
-        for repo_id in repos_to_sync {
-            if let Err(e) = sync_repo(&daemon, &repo_id).await {
-                repo_warn!(repo_log_label(&repo_id), "sync error: {:#}", e);
-            }
+        // Sync due repos concurrently up to MAX_CONCURRENT_SYNCS. Acquire the
+        // semaphore permit before locking `sync_lock` so unstarted repos stay
+        // unlocked (explicit `gitsitter sync` / `check --sync` can bypass a busy
+        // background queue, and untracked repos are never queued).
+        for (repo_id, lock) in repos_to_sync {
+            let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                break;
+            };
+            let Ok(guard) = lock.try_lock_owned() else {
+                continue;
+            };
+            let d = Arc::clone(&daemon);
+            in_flight.spawn(async move {
+                let _permit = permit;
+                let _repo_guard = guard;
+                if let Err(e) = sync_repo_inner(&d, &repo_id).await {
+                    repo_warn!(repo_log_label(&repo_id), "sync error: {:#}", e);
+                }
+            });
+        }
+    }
+
+    info!("sync loop shutting down");
+    if !in_flight.is_empty() {
+        // Give active background syncs a brief window to finish cleanly; abort
+        // and join any stragglers so no git child outlives socket/lock cleanup.
+        let drained = tokio::time::timeout(Duration::from_secs(4), async {
+            while in_flight.join_next().await.is_some() {}
+        })
+        .await;
+        if drained.is_err() {
+            in_flight.abort_all();
+            while in_flight.join_next().await.is_some() {}
         }
     }
 }
@@ -871,27 +928,19 @@ async fn sync_loop(daemon: SharedDaemon, mut shutdown_rx: watch::Receiver<bool>)
 // Per-repo sync
 // ---------------------------------------------------------------------------
 
+/// Sync a repo, waiting for any in-flight sync on the same repo to finish first.
+/// Used by explicit CLI `sync` / `check --sync` and tests so the caller always
+/// observes a completed sync.
 pub async fn sync_repo(daemon: &SharedDaemon, repo_id: &str) -> Result<Vec<SyncEvent>> {
-    {
-        let mut repos = daemon.repos.write().await;
-        if let Some(tr) = repos.get_mut(repo_id) {
-            if tr.in_sync {
-                return Ok(vec![]);
-            }
-            tr.in_sync = true;
+    let lock = {
+        let repos = daemon.repos.read().await;
+        match repos.get(repo_id) {
+            Some(tr) => Arc::clone(&tr.sync_lock),
+            None => return Ok(vec![]),
         }
-    }
-
-    let result = sync_repo_inner(daemon, repo_id).await;
-
-    {
-        let mut repos = daemon.repos.write().await;
-        if let Some(tr) = repos.get_mut(repo_id) {
-            tr.in_sync = false;
-        }
-    }
-
-    result
+    };
+    let _guard = lock.lock().await;
+    sync_repo_inner(daemon, repo_id).await
 }
 
 /// Defer a repo that can't be synced right now to its next scheduled refresh.
@@ -912,6 +961,11 @@ async fn sync_repo_inner(daemon: &SharedDaemon, repo_id: &str) -> Result<Vec<Syn
     let mut had_activity = false;
     let mut events: Vec<SyncEvent> = Vec::new();
 
+    // Skip if repo was untracked/purged before this worker started
+    if !daemon.repos.read().await.contains_key(repo_id) {
+        return Ok(events);
+    }
+
     // 1. Check repo exists
     if !repo_path.exists() {
         repo_warn!(repo_label, "repo path missing");
@@ -922,10 +976,7 @@ async fn sync_repo_inner(daemon: &SharedDaemon, repo_id: &str) -> Result<Vec<Syn
     // 2. Check for in-progress operations
     if git_ops::is_operation_in_progress(&repo_path) {
         // Skip silently — user is mid-operation
-        let mut repos = daemon.repos.write().await;
-        if let Some(tr) = repos.get_mut(repo_id) {
-            tr.last_sync = Some(Instant::now());
-        }
+        mark_skipped(daemon, repo_id).await;
         return Ok(events);
     }
 
@@ -939,15 +990,27 @@ async fn sync_repo_inner(daemon: &SharedDaemon, repo_id: &str) -> Result<Vec<Syn
         return Ok(events);
     }
 
-    // Refresh remote URLs from git on every sync cycle so stale cached
-    // values don't cause incorrect trust checks or status output (#8).
+    // Refresh remote URLs and in-repo `.gitsitter.toml` on every sync cycle so
+    // stale cached values don't cause incorrect trust checks, status output, or
+    // refresh intervals (#8), without doing disk I/O every second in sync_loop.
     let remote_urls = {
         let fresh_urls = git_ops::get_all_remote_urls(Path::new(repo_id)).unwrap_or_default();
+        let display_path_for_irc = {
+            let repos = daemon.repos.read().await;
+            repos.get(repo_id).map(|tr| tr.display_path.clone())
+        };
+        let fresh_irc = display_path_for_irc.and_then(|dp| {
+            InRepoConfig::load(Path::new(&dp)).unwrap_or_else(|e| {
+                repo_warn!(repo_label, "failed to load .gitsitter.toml: {:#}", e);
+                None
+            })
+        });
         let mut repos = daemon.repos.write().await;
         if let Some(tr) = repos.get_mut(repo_id) {
             if fresh_urls != tr.remote_urls {
                 tr.remote_urls = fresh_urls.clone();
             }
+            tr.in_repo_config = fresh_irc;
             fresh_urls
         } else {
             fresh_urls
@@ -957,9 +1020,8 @@ async fn sync_repo_inner(daemon: &SharedDaemon, repo_id: &str) -> Result<Vec<Syn
     let git_path = config.global.git_path.clone();
     let git_path_ref = git_path.as_deref();
 
-    // 3. Discover worktrees and build branch occupancy map
+    // 3. Discover worktrees (needed for fetch working dir)
     let worktrees = git_ops::list_worktrees(&repo_path).unwrap_or_default();
-    let occupancy = git_ops::branch_occupancy(&repo_path).unwrap_or_default();
 
     // 4. List branches (needed to determine remotes for fetch)
     let branches = git_ops::list_branches(&repo_path).unwrap_or_default();
@@ -987,77 +1049,91 @@ async fn sync_repo_inner(daemon: &SharedDaemon, repo_id: &str) -> Result<Vec<Syn
                 .iter()
                 .filter(|b| b.upstream_name.is_some())
                 .map(|b| b.remote.clone())
-                .collect::<std::collections::HashSet<_>>()
+                .collect::<HashSet<_>>()
                 .into_iter()
                 .filter(|remote_name| {
-                    // Skip disabled remotes
-                    if config.is_remote_disabled(repo_id, remote_name) {
-                        return false;
-                    }
-                    // Skip untrusted remotes
-                    if let Some(url) = remote_urls.get(remote_name) {
-                        config.is_remote_trusted(url)
-                    } else {
-                        true // unknown remote URL — allow (will likely fail at fetch)
-                    }
+                    is_remote_allowed(&config, repo_id, &remote_urls, remote_name)
                 })
                 .collect();
             if remotes.is_empty() && !remote_urls.is_empty() {
                 // Only add "origin" fallback if there are actual remotes configured
-                if let Some(url) = remote_urls.get("origin")
-                    && config.is_remote_trusted(url)
-                    && !config.is_remote_disabled(repo_id, "origin")
+                if remote_urls.contains_key("origin")
+                    && is_remote_allowed(&config, repo_id, &remote_urls, "origin")
                 {
                     remotes.push("origin".to_string());
                 }
             }
 
-            let mut any_success = false;
-            for remote in &remotes {
-                match git_ops::git_fetch(&fetch_path, remote, git_path_ref, GIT_TIMEOUT_SECS).await
-                {
-                    Ok(()) => {
-                        any_success = true;
-                    }
-                    Err(e) => {
-                        repo_warn!(repo_label, "fetch failed for remote {}: {:#}", remote, e);
+            if !remotes.is_empty() {
+                let mut any_success = false;
+                for remote in &remotes {
+                    match git_ops::git_fetch(&fetch_path, remote, git_path_ref, GIT_TIMEOUT_SECS)
+                        .await
+                    {
+                        Ok(()) => {
+                            any_success = true;
+                        }
+                        Err(e) => {
+                            repo_warn!(repo_label, "fetch failed for remote {}: {:#}", remote, e);
+                        }
                     }
                 }
-            }
 
-            if any_success {
-                events.push(SyncEvent::Fetch {
-                    remotes: remotes.clone(),
-                });
-                let mut repos = daemon.repos.write().await;
-                if let Some(tr) = repos.get_mut(repo_id) {
-                    tr.backoff.reset_fetch_backoff();
+                if any_success {
+                    events.push(SyncEvent::Fetch {
+                        remotes: remotes.clone(),
+                    });
+                    let mut repos = daemon.repos.write().await;
+                    if let Some(tr) = repos.get_mut(repo_id) {
+                        tr.backoff.reset_fetch_backoff();
+                    }
+                } else {
+                    let mut repos = daemon.repos.write().await;
+                    if let Some(tr) = repos.get_mut(repo_id) {
+                        tr.backoff.record_fetch_failure();
+                    }
+                    // Continue anyway — we can still process local state
                 }
-            } else {
-                let mut repos = daemon.repos.write().await;
-                if let Some(tr) = repos.get_mut(repo_id) {
-                    tr.backoff.record_fetch_failure();
-                }
-                // Continue anyway — we can still process local state
             }
         }
     }
 
-    // Build a set of canonical branches per (remote, remote_ref) pair.
+    // Re-read worktrees, occupancy, and branches after fetch so remote_oid
+    // reflects the freshly fetched remote tracking refs (FastForwardRef) and
+    // any branch checked out during the fetch isn't updated via update-ref.
+    // If occupancy discovery fails, skip mutations rather than acting on stale data.
+    let worktrees = match git_ops::list_worktrees(&repo_path) {
+        Ok(wts) => wts,
+        Err(e) => {
+            repo_warn!(
+                repo_label,
+                "failed to refresh worktrees after fetch, skipping branch updates: {:#}",
+                e
+            );
+            return Ok(events);
+        }
+    };
+    let occupancy = git_ops::branch_occupancy_from(&worktrees);
+    let branches = git_ops::list_branches(&repo_path).unwrap_or(branches);
+
+    // Build a set of canonical branches per (remote, remote_ref) pair,
+    // excluding branches whose remote is disabled or untrusted.
     // If multiple local branches track the same remote ref, the one whose
     // local name matches the remote ref is canonical; the rest are skipped.
     // If none match by name, skip all of them (ambiguous).
-    let canonical: std::collections::HashSet<usize> = {
+    let canonical: HashSet<usize> = {
         let mut by_target: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
         for (i, b) in branches.iter().enumerate() {
-            if b.upstream_name.is_some() {
+            if b.upstream_name.is_some()
+                && is_remote_allowed(&config, repo_id, &remote_urls, &b.remote)
+            {
                 by_target
                     .entry((&b.remote, &b.remote_ref))
                     .or_default()
                     .push(i);
             }
         }
-        let mut set = std::collections::HashSet::new();
+        let mut set = HashSet::new();
         for ((remote, remote_ref), indices) in &by_target {
             if indices.len() == 1 {
                 set.insert(indices[0]);
@@ -1094,6 +1170,8 @@ async fn sync_repo_inner(daemon: &SharedDaemon, repo_id: &str) -> Result<Vec<Syn
         set
     };
 
+    let mut seen_branches: HashSet<String> = HashSet::new();
+
     for (branch_idx, branch) in branches.iter().enumerate() {
         if !canonical.contains(&branch_idx) {
             continue;
@@ -1104,6 +1182,8 @@ async fn sync_repo_inner(daemon: &SharedDaemon, repo_id: &str) -> Result<Vec<Syn
             Some(u) => u.clone(),
             None => continue,
         };
+
+        seen_branches.insert(branch.name.clone());
 
         // 5a. Analyze merge status
         let analysis = match git_ops::analyze_merge(&repo_path, &branch.name) {
@@ -1122,8 +1202,11 @@ async fn sync_repo_inner(daemon: &SharedDaemon, repo_id: &str) -> Result<Vec<Syn
         let ref_name = format!("refs/heads/{}", branch.name);
 
         // Gather inputs for the pure decision function.
+        // Only scan the worktree for dirtiness / in-progress ops when a
+        // fast-forward merge into that checked-out worktree is actually needed.
         let is_checked_out = occupancy.contains_key(&branch.name);
-        let is_worktree_dirty = if is_checked_out {
+        let is_worktree_dirty = if is_checked_out && matches!(analysis, MergeAnalysis::FastForward)
+        {
             let wt_path = PathBuf::from(occupancy.get(&branch.name).unwrap());
             // A commit/rebase/merge in progress in that worktree must block the
             // ff-merge just like uncommitted changes do.
@@ -1141,6 +1224,7 @@ async fn sync_repo_inner(daemon: &SharedDaemon, repo_id: &str) -> Result<Vec<Syn
             git_ops::is_branch_owned_by_user_with_forge(
                 &repo_path,
                 &branch.name,
+                &branch.remote_ref,
                 branch_remote_url,
                 &daemon.forge_cache,
             )
@@ -1221,19 +1305,29 @@ async fn sync_repo_inner(daemon: &SharedDaemon, repo_id: &str) -> Result<Vec<Syn
                     BackoffOp::RecordPush => tr.backoff.record_push_failure(&ref_name),
                     BackoffOp::RecordFetch => tr.backoff.record_fetch_failure(),
                 }
+                let (prev_pull, prev_push) = tr
+                    .branches
+                    .get(&branch.name)
+                    .map(|b| (b.last_pull_at.clone(), b.last_push_at.clone()))
+                    .unwrap_or((None, None));
                 tr.set_branch(
                     &branch.name,
                     BranchRuntimeState {
                         state: outcome.state.clone(),
+                        upstream: if outcome.state == BranchState::UpstreamGone {
+                            None
+                        } else {
+                            Some(upstream_name.clone())
+                        },
                         last_pull_at: if outcome.mark_pull {
                             timestamp.clone()
                         } else {
-                            None
+                            prev_pull
                         },
                         last_push_at: if outcome.mark_push {
                             timestamp.clone()
                         } else {
-                            None
+                            prev_push
                         },
                         local_oid: outcome.local_oid.clone(),
                         remote_oid: outcome.remote_oid.clone(),
@@ -1255,12 +1349,13 @@ async fn sync_repo_inner(daemon: &SharedDaemon, repo_id: &str) -> Result<Vec<Syn
         }
     }
 
-    // 6. Update sync timestamp
+    // 6. Prune deleted / untracked / disabled branches and update sync timestamp
     let now_wall = chrono::Utc::now().to_rfc3339();
     let reason = {
         let mut repos = daemon.repos.write().await;
         let reason = repos.get(repo_id).and_then(|tr| tr.sync_reason.clone());
         if let Some(tr) = repos.get_mut(repo_id) {
+            tr.branches.retain(|name, _| seen_branches.contains(name));
             tr.last_sync = Some(Instant::now());
             tr.last_sync_wall = Some(now_wall);
             tr.sync_reason = None;
@@ -1455,6 +1550,16 @@ async fn execute_action(
             let remote_oid = branch.remote_oid.clone()?;
             let wt_path = occupancy.get(&branch.name)?;
             let wt_path_buf = PathBuf::from(wt_path);
+            // Revalidate HEAD right before merging so a branch switch since
+            // occupancy discovery cannot fast-forward the wrong branch.
+            if !git_ops::is_worktree_on_branch(&wt_path_buf, &branch.name) {
+                repo_info!(
+                    repo_label,
+                    "skipping ff-merge :{} — worktree HEAD changed",
+                    branch.name
+                );
+                return None;
+            }
             match git_ops::git_ff_merge(&wt_path_buf, upstream_name, git_path_ref, GIT_TIMEOUT_SECS)
                 .await
             {
@@ -1495,12 +1600,26 @@ async fn execute_action(
 
         SyncAction::FastForwardRef => {
             let remote_oid = branch.remote_oid.clone()?;
+            // Guard against the branch becoming checked out in a worktree
+            // since the post-fetch occupancy scan.
+            let now_checked_out = git_ops::branch_occupancy(repo_path)
+                .map(|occ| occ.contains_key(&branch.name))
+                .unwrap_or(true);
+            if now_checked_out {
+                repo_info!(
+                    repo_label,
+                    "skipping update-ref :{} — branch is now checked out",
+                    branch.name
+                );
+                return None;
+            }
             match git_ops::git_update_ref(
                 repo_path,
                 ref_name,
                 &remote_oid,
                 &branch.local_oid,
                 git_path_ref,
+                GIT_TIMEOUT_SECS,
             )
             .await
             {
@@ -1632,6 +1751,55 @@ async fn execute_action(
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Check whether a remote is both enabled and trusted for syncing.
+fn is_remote_allowed(
+    config: &UserConfig,
+    repo_id: &str,
+    remote_urls: &HashMap<String, String>,
+    remote_name: &str,
+) -> bool {
+    if config.is_remote_disabled(repo_id, remote_name) {
+        return false;
+    }
+    match remote_urls.get(remote_name) {
+        Some(url) => config.is_remote_trusted(url),
+        None => config.is_remote_trusted(remote_name),
+    }
+}
+
+/// Format the most recent pull/push timestamp as e.g. `"pulled 2m ago"` or `"pushed 45s ago"`.
+fn format_last_action(last_pull_at: Option<&str>, last_push_at: Option<&str>) -> Option<String> {
+    let parse = |ts: &str| chrono::DateTime::parse_from_rfc3339(ts).ok();
+    let (verb, dt) = match (last_pull_at.and_then(parse), last_push_at.and_then(parse)) {
+        (Some(pull), Some(push)) => {
+            if push >= pull {
+                ("pushed", push)
+            } else {
+                ("pulled", pull)
+            }
+        }
+        (Some(pull), None) => ("pulled", pull),
+        (None, Some(push)) => ("pushed", push),
+        (None, None) => return None,
+    };
+
+    let secs = chrono::Utc::now()
+        .signed_duration_since(dt.with_timezone(&chrono::Utc))
+        .num_seconds();
+    let rel = if secs < 0 {
+        "just now".to_string()
+    } else if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86400)
+    };
+    Some(format!("{verb} {rel}"))
+}
+
 /// Resolve a user-provided path to a canonical repo_id.
 fn resolve_repo_id_from_path(path: &str) -> Result<PathBuf> {
     let p = Path::new(path);
@@ -1656,6 +1824,72 @@ fn strip_windows_device_prefix(path: &str) -> String {
     path.strip_prefix(r"\\?\")
         .unwrap_or(path)
         .replace('\\', "/")
+}
+
+/// Check whether another daemon process currently holds the exclusive daemon lock.
+pub fn is_daemon_lock_held(daemon_pid: &Path) -> bool {
+    let lock_path = daemon_pid.with_extension("lock");
+    if !lock_path.exists() {
+        return false;
+    }
+    acquire_daemon_lock(daemon_pid).is_err()
+}
+
+/// Acquire a non-blocking exclusive process lock beside `daemon_pid` so two
+/// daemon starts cannot race past the socket check and unlink each other's endpoint.
+fn acquire_daemon_lock(daemon_pid: &Path) -> Result<std::fs::File> {
+    let lock_path = daemon_pid.with_extension("lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("failed to open daemon lock file: {}", lock_path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                anyhow::bail!(
+                    "gitsitter daemon is already running (lock held on {})",
+                    lock_path.display()
+                );
+            }
+            return Err(err).context("failed to acquire daemon process lock");
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+        };
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle() as _,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut overlapped,
+            )
+        };
+        if ok == 0 {
+            anyhow::bail!(
+                "gitsitter daemon is already running (lock held on {})",
+                lock_path.display()
+            );
+        }
+    }
+
+    Ok(file)
 }
 
 async fn wait_for_shutdown_signal(shutdown_rx: &mut watch::Receiver<bool>) -> Result<()> {

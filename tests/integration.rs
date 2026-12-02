@@ -464,6 +464,7 @@ mod transport_tests {
                         upstream: Some("origin/main".into()),
                         status: gitsitter::sync::BranchState::Synced,
                         last_action: None,
+                        error_message: None,
                     }],
                     untrusted_remotes: vec![],
                     untrusted_hosts: vec![],
@@ -892,5 +893,423 @@ mod git_ops_tests {
 
         let rewrite = git_ops::detect_history_rewrite(&repo_id, &branch).unwrap();
         assert_eq!(rewrite, git_ops::HistoryRewrite::RemoteAdvanced);
+    }
+}
+
+// ===========================================================================
+// 4. Daemon Sync Regression Tests
+// ===========================================================================
+
+#[cfg(unix)]
+mod daemon_sync_regression_tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use tokio::sync::{Notify, RwLock, watch};
+
+    use super::*;
+    use gitsitter::config::Disabled;
+    use gitsitter::daemon::{self, ConfigCell, Daemon, TrackedRepo};
+    use gitsitter::forge::ForgeCache;
+    use gitsitter::git_ops;
+    use gitsitter::sync::BranchState;
+
+    fn make_daemon(
+        paths: Paths,
+        config: UserConfig,
+        repo_id: &str,
+        display_path: &str,
+    ) -> Arc<Daemon> {
+        let remote_urls = git_ops::get_all_remote_urls(Path::new(repo_id)).unwrap_or_default();
+        let mut repos = HashMap::new();
+        repos.insert(
+            repo_id.to_string(),
+            TrackedRepo::new(repo_id.to_string(), display_path.to_string(), remote_urls),
+        );
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        Arc::new(Daemon {
+            paths,
+            config: ConfigCell::new(config),
+            start_time: Instant::now(),
+            repos: RwLock::new(repos),
+            sync_notify: Notify::new(),
+            shutdown_tx,
+            forge_cache: ForgeCache::new(),
+            latest_version: RwLock::new(None),
+        })
+    }
+
+    fn setup_tracked_clone(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf, String) {
+        let bare_dir = tmp.join("origin.git");
+        let work_dir = tmp.join("work");
+        create_bare_repo(&bare_dir);
+        let repo = clone_repo(&bare_dir, &work_dir);
+        repo.config()
+            .unwrap()
+            .set_str("user.name", "Test User")
+            .unwrap();
+        repo.config()
+            .unwrap()
+            .set_str("user.email", "test@example.com")
+            .unwrap();
+
+        make_commit(&repo, "README.md", "# hello", "initial");
+        let branch = repo.head().unwrap().shorthand().unwrap().to_string();
+        let mut remote = repo.find_remote("origin").unwrap();
+        remote
+            .push(&[&format!("refs/heads/{branch}")], None)
+            .unwrap();
+        drop(remote);
+
+        // Fetch and set upstream tracking ref
+        let mut remote = repo.find_remote("origin").unwrap();
+        remote.fetch::<&str>(&[], None, None).unwrap();
+        drop(remote);
+        let mut local_branch = repo.find_branch(&branch, git2::BranchType::Local).unwrap();
+        local_branch
+            .set_upstream(Some(&format!("origin/{branch}")))
+            .unwrap();
+
+        (bare_dir, work_dir, branch)
+    }
+
+    #[tokio::test]
+    async fn disabled_remote_is_not_pushed() {
+        let tmp = temp_dir();
+        let (bare_dir, work_dir, branch) = setup_tracked_clone(tmp.path());
+        let bare_before = git2::Repository::open(&bare_dir)
+            .unwrap()
+            .find_reference(&format!("refs/heads/{branch}"))
+            .unwrap()
+            .target()
+            .unwrap();
+
+        // Make a local commit ahead of origin
+        let repo = git2::Repository::open(&work_dir).unwrap();
+        make_commit(&repo, "local.txt", "do not push", "local commit");
+
+        let repo_id = git_ops::discover_repo_id(&work_dir)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let mut cfg = UserConfig::default();
+        cfg.repos.insert(
+            repo_id.clone(),
+            RepoConfig {
+                refresh_interval: None,
+                disabled: Some(Disabled::Remotes(vec!["origin".to_string()])),
+            },
+        );
+        let daemon = make_daemon(
+            test_paths(tmp.path()),
+            cfg,
+            &repo_id,
+            &work_dir.to_string_lossy(),
+        );
+
+        let events = daemon::sync_repo(&daemon, &repo_id).await.unwrap();
+        assert!(events.is_empty(), "disabled remote should emit no events");
+
+        let bare_after = git2::Repository::open(&bare_dir)
+            .unwrap()
+            .find_reference(&format!("refs/heads/{branch}"))
+            .unwrap()
+            .target()
+            .unwrap();
+        assert_eq!(
+            bare_before, bare_after,
+            "disabled remote must not be pushed"
+        );
+    }
+
+    #[tokio::test]
+    async fn untrusted_remote_is_not_pushed_or_fetched() {
+        let tmp = temp_dir();
+        let (_bare_dir, work_dir, branch) = setup_tracked_clone(tmp.path());
+
+        let repo = git2::Repository::open(&work_dir).unwrap();
+        // Point origin to an untrusted remote host URL
+        repo.remote_set_url("origin", "https://untrusted.example/org/repo.git")
+            .unwrap();
+        make_commit(&repo, "secret.txt", "local only", "local commit");
+
+        let repo_id = git_ops::discover_repo_id(&work_dir)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        // UserConfig::default() has no trusted hosts
+        let daemon = make_daemon(
+            test_paths(tmp.path()),
+            UserConfig::default(),
+            &repo_id,
+            &work_dir.to_string_lossy(),
+        );
+
+        let events = daemon::sync_repo(&daemon, &repo_id).await.unwrap();
+        assert!(
+            events.is_empty(),
+            "untrusted remote must be completely skipped (no fetch or push)"
+        );
+
+        let repos = daemon.repos.read().await;
+        let tr = &repos[&repo_id];
+        assert!(
+            !tr.branches.contains_key(&branch),
+            "branch on untrusted remote should not be processed"
+        );
+        assert_eq!(
+            tr.backoff.fetch_consecutive_failures, 0,
+            "skipping untrusted remotes must not accumulate fetch backoff"
+        );
+    }
+
+    #[tokio::test]
+    async fn fast_forward_ref_updates_non_checked_out_branch_in_single_sync() {
+        let tmp = temp_dir();
+        let (bare_dir, work_dir, main_branch) = setup_tracked_clone(tmp.path());
+
+        // Create and push a second branch, then switch back to main_branch so
+        // `feature` is NOT checked out.
+        let repo = git2::Repository::open(&work_dir).unwrap();
+        let head_commit = repo.head().unwrap().peel_to_commit().unwrap();
+        let mut feature = repo.branch("feature", &head_commit, false).unwrap();
+        let mut remote = repo.find_remote("origin").unwrap();
+        remote.push(&["refs/heads/feature"], None).unwrap();
+        remote.fetch::<&str>(&[], None, None).unwrap();
+        drop(remote);
+        feature.set_upstream(Some("origin/feature")).unwrap();
+        drop(feature);
+
+        // Advance origin/feature directly in the bare repo (simulating another dev)
+        let new_remote_oid = {
+            let bare = git2::Repository::open(&bare_dir).unwrap();
+            let tip = bare
+                .find_reference("refs/heads/feature")
+                .unwrap()
+                .peel_to_commit()
+                .unwrap();
+            let tree = tip.tree().unwrap();
+            let blob = bare.blob(b"from remote").unwrap();
+            let mut tb = bare.treebuilder(Some(&tree)).unwrap();
+            tb.insert("remote.txt", blob, 0o100644).unwrap();
+            let new_tree = bare.find_tree(tb.write().unwrap()).unwrap();
+            let sig = git2::Signature::now("Other Dev", "other@example.com").unwrap();
+            bare.commit(
+                Some("refs/heads/feature"),
+                &sig,
+                &sig,
+                "remote commit on feature",
+                &new_tree,
+                &[&tip],
+            )
+            .unwrap()
+        };
+
+        let repo_id = git_ops::discover_repo_id(&work_dir)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let daemon = make_daemon(
+            test_paths(tmp.path()),
+            UserConfig::default(),
+            &repo_id,
+            &work_dir.to_string_lossy(),
+        );
+
+        // ONE sync cycle must fetch AND update-ref `feature` to `new_remote_oid`
+        let _ = daemon::sync_repo(&daemon, &repo_id).await.unwrap();
+
+        let local_feature_oid = repo
+            .find_reference("refs/heads/feature")
+            .unwrap()
+            .target()
+            .unwrap();
+        assert_eq!(
+            local_feature_oid, new_remote_oid,
+            "FastForwardRef must update to the freshly fetched remote OID in a single sync"
+        );
+        // Ensure main_branch is still checked out
+        assert_eq!(repo.head().unwrap().shorthand(), Some(main_branch.as_str()));
+
+        // A second UpToDate sync must preserve `last_pull_at` on `feature`
+        let _ = daemon::sync_repo(&daemon, &repo_id).await.unwrap();
+        {
+            let repos = daemon.repos.read().await;
+            let state = &repos[&repo_id].branches["feature"];
+            assert_eq!(state.state, BranchState::Synced);
+            assert!(
+                state.last_pull_at.is_some(),
+                "last_pull_at should be preserved across subsequent UpToDate scans"
+            );
+        }
+
+        // Deleting local `feature` must prune it from daemon state on next sync
+        repo.find_branch("feature", git2::BranchType::Local)
+            .unwrap()
+            .delete()
+            .unwrap();
+        let _ = daemon::sync_repo(&daemon, &repo_id).await.unwrap();
+        {
+            let repos = daemon.repos.read().await;
+            assert!(
+                !repos[&repo_id].branches.contains_key("feature"),
+                "deleted branch should be pruned from in-memory branch state"
+            );
+        }
+    }
+
+    async fn rpc(socket: &Path, req: &Request) -> Response {
+        let mut stream = transport::connect_to_daemon(socket).await.unwrap();
+        transport::send_request(&mut stream, req).await.unwrap();
+        transport::recv_response(&mut stream).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn daemon_ipc_end_to_end_lifecycle() {
+        // Use system temp dir so the Unix socket path stays well under 108 bytes.
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_paths(tmp.path());
+
+        // Set up two repos: one active (with 2 branches to check sorting) and one disabled.
+        let (_bare1, work1, _branch1) = setup_tracked_clone(&tmp.path().join("r1"));
+        {
+            let repo1 = git2::Repository::open(&work1).unwrap();
+            let tip = repo1.head().unwrap().peel_to_commit().unwrap();
+            let mut b_alpha = repo1.branch("alpha", &tip, false).unwrap();
+            let mut remote = repo1.find_remote("origin").unwrap();
+            remote.push(&["refs/heads/alpha"], None).unwrap();
+            remote.fetch::<&str>(&[], None, None).unwrap();
+            drop(remote);
+            b_alpha.set_upstream(Some("origin/alpha")).unwrap();
+        }
+
+        let (_bare2, work2, _) = setup_tracked_clone(&tmp.path().join("r2"));
+        let disabled_repo_id = git_ops::discover_repo_id(&work2)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        UserConfig::update_repo(&paths, &disabled_repo_id, |entry| {
+            entry.disabled = Some(Disabled::All(true));
+        })
+        .unwrap();
+
+        // Start real daemon on temp socket
+        let daemon_paths = paths.clone();
+        let daemon_handle = tokio::spawn(async move { daemon::run_daemon(&daemon_paths).await });
+
+        // Wait for socket to become ready
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while !transport::is_daemon_running(&paths.socket_path) {
+            assert!(
+                Instant::now() < ready_deadline,
+                "daemon socket did not become ready in time"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // Single-instance guard: starting a second daemon on the same socket must fail
+        let second = daemon::run_daemon(&paths).await;
+        assert!(
+            second.is_err(),
+            "second daemon run must fail while first daemon is active"
+        );
+        assert!(
+            transport::is_daemon_running(&paths.socket_path),
+            "failed second daemon must not break the running daemon's socket"
+        );
+
+        // DaemonStatus
+        match rpc(&paths.socket_path, &Request::DaemonStatus).await {
+            Response::DaemonStatus { repos_watched, .. } => assert_eq!(repos_watched, 0),
+            other => panic!("unexpected DaemonStatus response: {other:?}"),
+        }
+
+        // PromptCheck on disabled repo must NOT rewrite repos.toml or auto-register
+        let repos_before = std::fs::read_to_string(&paths.repos_file).unwrap();
+        match rpc(
+            &paths.socket_path,
+            &Request::PromptCheck {
+                repo_path: work2.to_string_lossy().to_string(),
+            },
+        )
+        .await
+        {
+            Response::Error { message } => assert!(
+                message.contains("disabled"),
+                "expected disabled message, got: {message}"
+            ),
+            other => panic!("expected Error for disabled repo, got: {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(&paths.repos_file).unwrap(),
+            repos_before,
+            "PromptCheck on disabled repo must not modify repos.toml"
+        );
+
+        // PromptCheck on active repo auto-registers it
+        match rpc(
+            &paths.socket_path,
+            &Request::PromptCheck {
+                repo_path: work1.to_string_lossy().to_string(),
+            },
+        )
+        .await
+        {
+            Response::Status { data } => assert!(data.newly_registered),
+            other => panic!("unexpected PromptCheck response: {other:?}"),
+        }
+
+        // Sync active repo and verify branches are sorted and have upstreams cached in-memory
+        match rpc(
+            &paths.socket_path,
+            &Request::Sync {
+                repo_path: Some(work1.to_string_lossy().to_string()),
+                all: false,
+            },
+        )
+        .await
+        {
+            Response::SyncComplete { data, .. } => {
+                let names: Vec<&str> = data.branches.iter().map(|b| b.name.as_str()).collect();
+                let mut sorted = names.clone();
+                sorted.sort();
+                assert_eq!(names, sorted, "branches should be deterministically sorted");
+                assert!(names.contains(&"alpha"));
+                assert!(
+                    data.branches.iter().all(|b| b.upstream.is_some()),
+                    "all synced branches should have cached upstream names"
+                );
+            }
+            other => panic!("unexpected Sync response: {other:?}"),
+        }
+
+        // GlobalStatus
+        match rpc(
+            &paths.socket_path,
+            &Request::Status {
+                repo_path: None,
+                global: true,
+            },
+        )
+        .await
+        {
+            Response::GlobalStatus { repos } => assert_eq!(repos.len(), 1),
+            other => panic!("unexpected GlobalStatus response: {other:?}"),
+        }
+
+        // Graceful shutdown
+        match rpc(&paths.socket_path, &Request::Shutdown).await {
+            Response::Ok { .. } => {}
+            other => panic!("unexpected Shutdown response: {other:?}"),
+        }
+
+        let res = tokio::time::timeout(Duration::from_secs(6), daemon_handle)
+            .await
+            .expect("daemon did not shut down in time")
+            .expect("daemon task panicked");
+        res.expect("daemon exited with error");
+        assert!(!paths.socket_path.exists(), "socket should be cleaned up");
+        assert!(!paths.daemon_pid.exists(), "PID file should be cleaned up");
     }
 }

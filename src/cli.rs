@@ -51,11 +51,11 @@ async fn notify_daemon_reload(paths: &Paths) {
 // ---------------------------------------------------------------------------
 
 /// Print a one-liner if a newer version is available (from cached state file).
-fn print_update_hint() {
+fn print_update_hint(paths: &Paths) {
     if std::env::var_os("GITSITTER_NO_UPDATE_CHECK").is_some() {
         return;
     }
-    if let Some(v) = crate::self_update::cached_update_available() {
+    if let Some(v) = crate::self_update::cached_update_available(paths) {
         eprintln!(
             "\ngitsitter {v} available (current: v{}), run `gitsitter self-update`",
             crate::self_update::current_version()
@@ -171,7 +171,11 @@ fn json_status(data: &transport::StatusData) -> JsonStatus {
             upstream: branch.upstream.clone(),
             status: branch.status.status_str().to_string(),
             clean: branch.status.is_synced(),
-            reason: branch.status.hold_message().map(str::to_string),
+            reason: branch
+                .status
+                .hold_message()
+                .map(str::to_string)
+                .or_else(|| branch.error_message.clone()),
             last_action: branch.last_action.clone(),
         })
         .collect();
@@ -262,9 +266,9 @@ fn resolve_remote_target<'a>(
         }
         return Ok(Some(name));
     }
-    // No argument: if exactly one remote, target it; otherwise error
-    if remote_urls.len() == 1 {
-        return Ok(None); // single remote — whole-repo enable/disable is unambiguous
+    // No argument: if zero or one remote, whole-repo enable/disable is unambiguous
+    if remote_urls.len() <= 1 {
+        return Ok(None);
     }
     let names: Vec<&str> = remote_urls.keys().map(|s| s.as_str()).collect();
     bail!(
@@ -328,7 +332,7 @@ pub async fn handle_status(paths: &Paths, global: bool, json: bool) -> Result<()
             eprintln!("unexpected response from daemon");
         }
     }
-    print_update_hint();
+    print_update_hint(paths);
     Ok(())
 }
 
@@ -451,7 +455,9 @@ pub async fn handle_check(paths: &Paths, path: Option<&str>, sync: bool) -> i32 
         let reason = branch
             .status
             .hold_message()
-            .unwrap_or_else(|| branch.status.hold_detail());
+            .map(str::to_string)
+            .or_else(|| branch.error_message.as_deref().map(one_line_reason))
+            .unwrap_or_else(|| branch.status.hold_detail().to_string());
         println!(
             "{}\t{}\t{}",
             branch.name,
@@ -856,17 +862,19 @@ pub async fn handle_log(
     if follow {
         let latest = log_files.last().unwrap();
         if let Some(ref filter) = repo_filter {
-            // tail -f with grep filtering
-            let tail = std::process::Command::new("tail")
+            // tail -f with fixed-string grep filtering
+            let mut tail = std::process::Command::new("tail")
                 .args(["-f", &latest.to_string_lossy()])
                 .stdout(std::process::Stdio::piped())
                 .spawn()
                 .context("failed to run tail")?;
             let status = std::process::Command::new("grep")
-                .args(["--line-buffered", filter])
-                .stdin(tail.stdout.unwrap())
+                .args(["--line-buffered", "-F", "--", filter])
+                .stdin(tail.stdout.take().unwrap())
                 .status()
                 .context("failed to run grep")?;
+            let _ = tail.kill();
+            let _ = tail.wait();
             if !status.success() {
                 // grep exits 1 on no match / interrupt, that's fine
             }
@@ -880,23 +888,25 @@ pub async fn handle_log(
             }
         }
     } else if let Some(ref filter) = repo_filter {
-        // cat all log files, grep for repo, pipe to less
-        let cat = std::process::Command::new("cat")
+        // cat all log files, fixed-string grep for repo, pipe to less
+        let mut cat = std::process::Command::new("cat")
             .args(log_files.iter().map(|p| p.as_os_str()))
             .stdout(std::process::Stdio::piped())
             .spawn()
             .context("failed to run cat")?;
-        let grep = std::process::Command::new("grep")
-            .arg(filter)
-            .stdin(cat.stdout.unwrap())
+        let mut grep = std::process::Command::new("grep")
+            .args(["-F", "--", filter])
+            .stdin(cat.stdout.take().unwrap())
             .stdout(std::process::Stdio::piped())
             .spawn()
             .context("failed to run grep")?;
         let status = std::process::Command::new("less")
             .args(["-Rf", "+G"])
-            .stdin(grep.stdout.unwrap())
+            .stdin(grep.stdout.take().unwrap())
             .status()
             .context("failed to run less")?;
+        let _ = cat.wait();
+        let _ = grep.wait();
         if !status.success() && status.code() != Some(1) {
             bail!("less exited with {}", status);
         }
@@ -1202,6 +1212,22 @@ pub async fn handle_daemon_stop(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
+async fn wait_for_daemon_stopped(paths: &Paths, timeout: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    let poll_interval = std::time::Duration::from_millis(50);
+
+    while start.elapsed() < timeout {
+        if !transport::is_daemon_running(&paths.socket_path)
+            && !crate::daemon::is_daemon_lock_held(&paths.daemon_pid)
+        {
+            return true;
+        }
+        tokio::time::sleep(poll_interval).await;
+    }
+
+    false
+}
+
 pub async fn handle_daemon_restart(paths: &Paths) -> Result<()> {
     // Stop if running
     if transport::is_daemon_running(&paths.socket_path)
@@ -1209,8 +1235,9 @@ pub async fn handle_daemon_restart(paths: &Paths) -> Result<()> {
     {
         let req = Request::Shutdown;
         let _ = roundtrip(&mut stream, &req).await;
-        // Give it a moment to shut down
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        if !wait_for_daemon_stopped(paths, std::time::Duration::from_secs(6)).await {
+            bail!("daemon did not stop within 6s; stop it manually and retry");
+        }
     }
     // Start
     handle_daemon_start(paths).await
@@ -1233,7 +1260,7 @@ fn build_daemon_path() -> String {
     const WHICH_CMD: &str = "where.exe";
 
     let mut dirs = Vec::new();
-    for tool in ["git", "ssh", "gh", "claude"] {
+    for tool in ["git", "ssh", "gh", "grep", "sed", "env"] {
         if let Ok(output) = std::process::Command::new(WHICH_CMD).arg(tool).output()
             && output.status.success()
         {
@@ -1246,6 +1273,12 @@ fn build_daemon_path() -> String {
                     dirs.push(d);
                 }
             }
+        }
+    }
+    #[cfg(not(windows))]
+    for fallback in ["/usr/local/bin", "/usr/bin", "/bin"] {
+        if Path::new(fallback).is_dir() && !dirs.iter().any(|d| d == fallback) {
+            dirs.push(fallback.to_string());
         }
     }
     if dirs.is_empty() {
@@ -1528,18 +1561,27 @@ pub async fn handle_prompt(paths: &Paths) -> Result<()> {
     };
 
     if let Response::Status { data } = resp {
+        let opts = load_display_opts(paths);
         let dp = display_path(&data.display_path);
+        let pkg_prefix = if opts.emoji { "\u{1F4E6} " } else { "" };
+        let warn_prefix = if opts.emoji {
+            "\u{26A0}\u{FE0F} "
+        } else {
+            "! "
+        };
+        let dirty_prefix = if opts.emoji { "\u{270F}\u{FE0F} " } else { "" };
 
         if data.newly_registered {
             let remote_names: Vec<&str> = data.remote_urls.keys().map(|s| s.as_str()).collect();
             if remote_names.is_empty() {
                 println!(
-                    "gitsitter: Registered repo \u{1F4E6} {}, syncing tracking branches",
-                    dp
+                    "gitsitter: Registered repo {}{}, syncing tracking branches",
+                    pkg_prefix, dp
                 );
             } else {
                 println!(
-                    "gitsitter: Registered repo \u{1F4E6} {}, syncing tracking branches on {}",
+                    "gitsitter: Registered repo {}{}, syncing tracking branches on {}",
+                    pkg_prefix,
                     dp,
                     remote_names.join(", ")
                 );
@@ -1552,54 +1594,54 @@ pub async fn handle_prompt(paths: &Paths) -> Result<()> {
                     .unwrap_or("?");
                 let host = crate::config::extract_host(url).unwrap_or_else(|| url.to_string());
                 println!(
-                    "gitsitter: \u{26A0}\u{FE0F} remote '{}' at {} not trusted \u{2014} run 'gitsitter trust {}' to enable syncing",
-                    name, url, host,
+                    "gitsitter: {}remote '{}' at {} not trusted \u{2014} run 'gitsitter trust {}' to enable syncing",
+                    warn_prefix, name, url, host,
                 );
             }
         }
 
-        // (emoji, branch name, reason) for each branch that warrants a notice.
+        // (prefix, branch name, reason) for each branch that warrants a notice.
         // The explicit allowlist keeps quiet states (Synced, UpstreamGone,
         // history-rewrite, ...) silent — same set as before.
         let mut issues = Vec::new();
 
         for b in &data.branches {
-            let (emoji, reason) = match &b.status {
+            let (prefix, reason) = match &b.status {
                 BranchState::LocalAheadNotOwned => (
-                    "\u{1F4E6}",
+                    pkg_prefix,
                     "unpushed changes (last remote commit by someone else)".to_string(),
                 ),
                 BranchState::DivergedNotOwned => (
-                    "\u{1F4E6}",
+                    pkg_prefix,
                     "diverged (last remote commit by someone else)".to_string(),
                 ),
                 BranchState::Diverged => (
-                    "\u{1F4E6}",
+                    pkg_prefix,
                     "diverged \u{2014} resolve manually (merge or rebase)".to_string(),
                 ),
                 BranchState::DirtyWorktree => (
-                    "\u{270F}\u{FE0F}",
+                    dirty_prefix,
                     "dirty worktree \u{2014} commit or stash to sync".to_string(),
                 ),
                 BranchState::Failed(_) => (
-                    "\u{1F4E6}",
+                    pkg_prefix,
                     format!("sync error ({})", b.status.status_str().replace('_', " ")),
                 ),
                 _ => continue,
             };
-            issues.push((emoji, b.name.as_str(), reason));
+            issues.push((prefix, b.name.as_str(), reason));
         }
 
         match issues.len() {
             0 => {}
             1 => {
-                let (emoji, branch, reason) = &issues[0];
-                println!("gitsitter: {} {}/{}  {}", emoji, dp, branch, reason);
+                let (prefix, branch, reason) = &issues[0];
+                println!("gitsitter: {}{}/{}  {}", prefix, dp, branch, reason);
             }
             n => {
                 println!("gitsitter: {} \u{2014} {} branches need attention", dp, n);
-                for (emoji, branch, reason) in &issues {
-                    println!("  {} {}  {}", emoji, branch, reason);
+                for (prefix, branch, reason) in &issues {
+                    println!("  {}{}  {}", prefix, branch, reason);
                 }
             }
         }
@@ -1636,18 +1678,21 @@ mod tests {
                 upstream: Some("origin/main".to_string()),
                 status: BranchState::Synced,
                 last_action: Some("pushed 45s ago".to_string()),
+                error_message: None,
             },
             transport::BranchStatusData {
                 name: "feature".to_string(),
                 upstream: Some("origin/feature".to_string()),
                 status: BranchState::Diverged,
                 last_action: None,
+                error_message: None,
             },
             transport::BranchStatusData {
                 name: "broken".to_string(),
                 upstream: Some("origin/broken".to_string()),
                 status: BranchState::Failed(ActionError::PushRejected),
                 last_action: None,
+                error_message: Some("remote rejected push".to_string()),
             },
         ]);
 
@@ -1666,6 +1711,7 @@ mod tests {
         );
         assert_eq!(rendered["branches"][2]["status"], "push_rejected");
         assert_eq!(rendered["branches"][2]["clean"], false);
+        assert_eq!(rendered["branches"][2]["reason"], "remote rejected push");
     }
 
     #[test]
@@ -1676,24 +1722,28 @@ mod tests {
                 upstream: Some("origin/main".to_string()),
                 status: BranchState::Synced,
                 last_action: None,
+                error_message: None,
             },
             transport::BranchStatusData {
                 name: "dirty".to_string(),
                 upstream: Some("origin/dirty".to_string()),
                 status: BranchState::DirtyWorktree,
                 last_action: None,
+                error_message: None,
             },
             transport::BranchStatusData {
                 name: "gone".to_string(),
                 upstream: None,
                 status: BranchState::UpstreamGone,
                 last_action: None,
+                error_message: None,
             },
             transport::BranchStatusData {
                 name: "failed".to_string(),
                 upstream: Some("origin/failed".to_string()),
                 status: BranchState::Failed(ActionError::NetworkError),
                 last_action: None,
+                error_message: None,
             },
         ]);
 
