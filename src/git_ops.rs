@@ -678,21 +678,38 @@ pub async fn is_branch_owned_by_user_with_forge(
     remote_url: Option<&str>,
     forge_cache: &crate::forge::ForgeCache,
 ) -> Result<bool> {
-    // 1. Local committer email match
-    if is_branch_owned_by_user(repo_id, branch_name)? {
+    // 1. Local committer email match + extract upstream committer email in one blocking pass
+    let repo_id_owned = repo_id.to_path_buf();
+    let branch_owned = branch_name.to_string();
+    let (local_match, committer_email) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let repo = git2::Repository::open(&repo_id_owned)
+            .with_context(|| format!("failed to open repo at {}", repo_id_owned.display()))?;
+        let user_email = repo
+            .config()
+            .ok()
+            .and_then(|c| c.get_string("user.email").ok());
+        let committer_email = get_upstream_committer_email(&repo, &branch_owned)?;
+        let local_match = match (&user_email, &committer_email) {
+            (Some(u), Some(c)) => c.eq_ignore_ascii_case(u),
+            _ => false,
+        };
+        Ok((local_match, committer_email))
+    })
+    .await
+    .context("ownership check task panicked")??;
+
+    if local_match {
         return Ok(true);
     }
 
     let gh_repo = remote_url.and_then(crate::forge::parse_github_remote);
 
     // 2. Check committer email against forge emails
-    if gh_repo.is_some() {
-        let repo = git2::Repository::open(repo_id)?;
-        if let Some(committer_email) = get_upstream_committer_email(&repo, branch_name)?
-            && forge_cache.email_matches_user(&committer_email).await
-        {
-            return Ok(true);
-        }
+    if gh_repo.is_some()
+        && let Some(ref email) = committer_email
+        && forge_cache.email_matches_user(email).await
+    {
+        return Ok(true);
     }
 
     // 3. Check PR ownership (against the remote branch name)
