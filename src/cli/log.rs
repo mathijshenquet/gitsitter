@@ -238,10 +238,7 @@ fn drain_file_lines<W: Write>(
         }
     }
 
-    if wrote_any && !flush_checked(writer)? {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(!wrote_any || flush_checked(writer)?)
 }
 
 /// Follow the latest `daemon.log*` file (draining the old handle across daily
