@@ -1,6 +1,6 @@
 //! Shell hook generation and installation for bash, zsh, and fish.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
@@ -55,12 +55,14 @@ pub fn shell_config_path(shell: &str) -> Result<PathBuf> {
 
 /// Install the shell hook by appending to the shell's config file.
 ///
-/// If the hook is already installed (detected by `__gitsitter_hook` in the file),
-/// this is a no-op and returns Ok.
+/// If the hook is already installed, replaces the existing hook block in place.
 pub fn install_hook(shell: &str) -> Result<()> {
     let hook_script = generate_hook(shell)?;
     let config_path = shell_config_path(shell)?;
+    install_hook_at(&config_path, &hook_script)
+}
 
+fn install_hook_at(config_path: &Path, hook_script: &str) -> Result<()> {
     // Ensure parent directory exists (relevant for fish)
     if let Some(parent) = config_path.parent() {
         std::fs::create_dir_all(parent)
@@ -68,7 +70,7 @@ pub fn install_hook(shell: &str) -> Result<()> {
     }
 
     // Read existing content, or empty string if file doesn't exist
-    let existing = match std::fs::read_to_string(&config_path) {
+    let existing = match std::fs::read_to_string(config_path) {
         Ok(content) => content,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => {
@@ -93,7 +95,7 @@ pub fn install_hook(shell: &str) -> Result<()> {
         updated.push_str(&existing[..start]);
         updated.push_str(&block);
         updated.push_str(&existing[end..]);
-        std::fs::write(&config_path, updated)
+        std::fs::write(config_path, updated)
             .with_context(|| format!("failed to write {}", config_path.display()))?;
         return Ok(());
     }
@@ -103,7 +105,7 @@ pub fn install_hook(shell: &str) -> Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&config_path)
+        .open(config_path)
         .with_context(|| format!("failed to open {} for writing", config_path.display()))?;
 
     file.write_all(format!("\n{block}").as_bytes())
@@ -119,8 +121,11 @@ pub fn install_hook(shell: &str) -> Result<()> {
 /// If the markers are not found, this is a no-op.
 pub fn uninstall_hook(shell: &str) -> Result<()> {
     let config_path = shell_config_path(shell)?;
+    uninstall_hook_at(&config_path)
+}
 
-    let content = match std::fs::read_to_string(&config_path) {
+fn uninstall_hook_at(config_path: &Path) -> Result<()> {
+    let content = match std::fs::read_to_string(config_path) {
         Ok(content) => content,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => {
@@ -154,7 +159,7 @@ pub fn uninstall_hook(shell: &str) -> Result<()> {
     new_content.push_str(&content[..start]);
     new_content.push_str(&content[end..]);
 
-    std::fs::write(&config_path, &new_content)
+    std::fs::write(config_path, &new_content)
         .with_context(|| format!("failed to write {}", config_path.display()))?;
 
     Ok(())
@@ -192,7 +197,7 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn supported_shells_has_three() {
+    fn supported_shells_lists_all_five() {
         let shells = supported_shells();
         assert_eq!(shells.len(), 5);
         assert!(shells.contains(&"bash"));
@@ -269,7 +274,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn detect_shell_from_env() {
+        let orig = std::env::var_os("SHELL");
         unsafe { std::env::set_var("SHELL", "/bin/zsh") };
         assert_eq!(detect_shell(), Some("zsh".to_string()));
         unsafe { std::env::set_var("SHELL", "/usr/bin/bash") };
@@ -281,6 +288,10 @@ mod tests {
             assert_eq!(detect_shell(), Some("powershell".to_string()));
         } else {
             assert_eq!(detect_shell(), None);
+        }
+        match orig {
+            Some(val) => unsafe { std::env::set_var("SHELL", val) },
+            None => unsafe { std::env::remove_var("SHELL") },
         }
     }
 
@@ -296,52 +307,26 @@ mod tests {
             writeln!(f, "export PATH=$HOME/bin:$PATH").unwrap();
         }
 
-        // Patch shell_config_path by directly testing the install/uninstall logic
-        // Since we can't easily override shell_config_path, test the core logic directly.
-
         let hook_script = generate_hook("bash").unwrap();
-        let existing = std::fs::read_to_string(&config_file).unwrap();
-        assert!(!existing.contains("__gitsitter_hook"));
-
-        // Simulate install
-        let block = format!("\n{HOOK_START_MARKER}\n{hook_script}\n{HOOK_END_MARKER}\n");
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&config_file)
-            .unwrap();
-        file.write_all(block.as_bytes()).unwrap();
-        drop(file);
+        install_hook_at(&config_file, &hook_script).unwrap();
 
         let content = std::fs::read_to_string(&config_file).unwrap();
         assert!(content.contains("__gitsitter_hook"));
         assert!(content.contains(HOOK_START_MARKER));
         assert!(content.contains(HOOK_END_MARKER));
-        // Original content preserved
         assert!(content.contains("export PATH=$HOME/bin:$PATH"));
 
-        // Simulate uninstall
-        let start = content.find(HOOK_START_MARKER).unwrap();
-        let end = content.find(HOOK_END_MARKER).unwrap() + HOOK_END_MARKER.len();
-        let end = if content[end..].starts_with('\n') {
-            end + 1
-        } else {
-            end
-        };
-        let start = if start > 0 && content.as_bytes()[start - 1] == b'\n' {
-            start - 1
-        } else {
-            start
-        };
+        // Re-installing updates in place without duplicating markers
+        install_hook_at(&config_file, &hook_script).unwrap();
+        let after_reinstall = std::fs::read_to_string(&config_file).unwrap();
+        assert_eq!(after_reinstall.matches(HOOK_START_MARKER).count(), 1);
+        assert_eq!(after_reinstall.matches(HOOK_END_MARKER).count(), 1);
 
-        let mut new_content = String::new();
-        new_content.push_str(&content[..start]);
-        new_content.push_str(&content[end..]);
-        std::fs::write(&config_file, &new_content).unwrap();
+        uninstall_hook_at(&config_file).unwrap();
 
         let after = std::fs::read_to_string(&config_file).unwrap();
         assert!(!after.contains("__gitsitter_hook"));
         assert!(!after.contains(HOOK_START_MARKER));
-        // Original content still there
         assert!(after.contains("export PATH=$HOME/bin:$PATH"));
     }
 }

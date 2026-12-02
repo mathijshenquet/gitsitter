@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -34,6 +34,7 @@ pub fn parse_github_remote(url: &str) -> Option<GitHubRepo> {
     // SSH: git@github.com:owner/repo.git
     if let Some(rest) = url.strip_prefix("git@github.com:") {
         let rest = rest.strip_suffix(".git").unwrap_or(rest);
+        let rest = rest.strip_suffix('/').unwrap_or(rest);
         let parts: Vec<&str> = rest.splitn(2, '/').collect();
         if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() {
             return Some(GitHubRepo {
@@ -117,6 +118,20 @@ async fn gh_api(endpoint: &str) -> Result<serde_json::Value> {
     Ok(json)
 }
 
+/// Percent-encode a string for use in a URL query parameter value (RFC 3986 unreserved).
+fn encode_query_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for byte in s.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Forge cache
 // ---------------------------------------------------------------------------
@@ -125,8 +140,9 @@ type PrCacheMap = HashMap<(String, String, String), (bool, Instant)>;
 
 /// Cached forge data, shared across sync cycles.
 pub struct ForgeCache {
-    /// Whether `gh` is available. Checked once at first use.
-    gh_available: Mutex<Option<bool>>,
+    /// Whether `gh` is available, with timestamp so a `false` result expires
+    /// and a user who authenticates `gh` later doesn't need to restart the daemon.
+    gh_available: Mutex<Option<(bool, Instant)>>,
     /// Cached GitHub username + verified emails.
     /// (username, emails, fetched_at)
     user_info: Mutex<Option<(String, Vec<String>, Instant)>>,
@@ -137,6 +153,7 @@ pub struct ForgeCache {
 
 const USER_INFO_TTL: Duration = Duration::from_secs(3600); // 1 hour
 const PR_CACHE_TTL: Duration = Duration::from_secs(300); // 5 minutes
+const GH_UNAVAILABLE_TTL: Duration = Duration::from_secs(300); // 5 minutes
 
 impl Default for ForgeCache {
     fn default() -> Self {
@@ -153,11 +170,16 @@ impl ForgeCache {
         }
     }
 
-    /// Check if `gh` is available (cached after first check).
+    /// Check if `gh` is available (cached; `false` re-checks after `GH_UNAVAILABLE_TTL`).
     async fn ensure_gh(&self) -> bool {
         {
-            let cached = self.gh_available.lock().unwrap();
-            if let Some(available) = *cached {
+            let cached = self
+                .gh_available
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some((available, checked_at)) = *cached
+                && (available || checked_at.elapsed() < GH_UNAVAILABLE_TTL)
+            {
                 return available;
             }
         }
@@ -165,20 +187,29 @@ impl ForgeCache {
         if !available {
             debug!("gh CLI not available or not authenticated");
         }
-        *self.gh_available.lock().unwrap() = Some(available);
+        *self
+            .gh_available
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((available, Instant::now()));
         available
     }
 
     /// Invalidate the gh availability cache (e.g. after an auth failure).
     fn invalidate_gh(&self) {
-        *self.gh_available.lock().unwrap() = None;
+        *self
+            .gh_available
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// Get the authenticated GitHub user's username and verified emails.
     async fn get_user_info(&self) -> Result<(String, Vec<String>)> {
         // Check cache
         {
-            let cached = self.user_info.lock().unwrap();
+            let cached = self
+                .user_info
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if let Some((ref username, ref emails, fetched_at)) = *cached
                 && fetched_at.elapsed() < USER_INFO_TTL
             {
@@ -209,7 +240,11 @@ impl ForgeCache {
             emails.len()
         );
 
-        *self.user_info.lock().unwrap() = Some((username.clone(), emails.clone(), Instant::now()));
+        *self
+            .user_info
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            Some((username.clone(), emails.clone(), Instant::now()));
         Ok((username, emails))
     }
 
@@ -245,7 +280,7 @@ impl ForgeCache {
             branch.to_string(),
         );
         {
-            let cache = self.pr_cache.lock().unwrap();
+            let cache = self.pr_cache.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some((is_owned, fetched_at)) = cache.get(&cache_key)
                 && fetched_at.elapsed() < PR_CACHE_TTL
             {
@@ -261,9 +296,10 @@ impl ForgeCache {
             }
         };
 
+        let head_param = encode_query_component(&format!("{}:{}", gh_repo.owner, branch));
         let endpoint = format!(
-            "/repos/{}/{}/pulls?head={}:{}&state=open",
-            gh_repo.owner, gh_repo.repo, gh_repo.owner, branch
+            "/repos/{}/{}/pulls?head={}&state=open",
+            gh_repo.owner, gh_repo.repo, head_param
         );
 
         let is_owned = match gh_api(&endpoint).await {
@@ -305,10 +341,9 @@ impl ForgeCache {
             gh_repo.owner, gh_repo.repo, branch, is_owned
         );
 
-        self.pr_cache
-            .lock()
-            .unwrap()
-            .insert(cache_key, (is_owned, Instant::now()));
+        let mut cache = self.pr_cache.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.retain(|_, (_, fetched_at)| fetched_at.elapsed() < PR_CACHE_TTL);
+        cache.insert(cache_key, (is_owned, Instant::now()));
 
         is_owned
     }
@@ -375,5 +410,20 @@ mod tests {
         assert!(parse_github_remote("git@github.com:repo.git").is_none());
         assert!(parse_github_remote("https://github.com/user").is_none());
         assert!(parse_github_remote("not a url").is_none());
+    }
+
+    #[test]
+    fn parse_ssh_trailing_slash() {
+        let r = parse_github_remote("git@github.com:user/repo/").unwrap();
+        assert_eq!(r.owner, "user");
+        assert_eq!(r.repo, "repo");
+    }
+
+    #[test]
+    fn encode_query_component_escapes_reserved_chars() {
+        assert_eq!(
+            encode_query_component("owner:feat/foo#1&bar+baz"),
+            "owner%3Afeat%2Ffoo%231%26bar%2Bbaz"
+        );
     }
 }

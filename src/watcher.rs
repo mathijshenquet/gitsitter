@@ -1,8 +1,9 @@
 //! Filesystem watcher for near-instant reaction to local git changes.
 //!
-//! Uses the `notify` crate to watch `.git/refs/heads/`, `.git/HEAD`, and
-//! `.git/refs/remotes/` per registered repo. Events are debounced per-repo
-//! (configurable, default 1s) before triggering a sync cycle.
+//! Uses the `notify` crate to watch `.git/refs/heads/`, `.git/refs/remotes/`,
+//! and `.git/` (non-recursively, filtered to `HEAD` and `packed-refs`, so
+//! atomic renames like `HEAD.lock -> HEAD` don't lose the inotify inode watch).
+//! Events are debounced per-repo before triggering a sync cycle.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -20,19 +21,11 @@ use crate::daemon::Daemon;
 const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(200);
 const SELF_TRIGGER_SUPPRESSION: Duration = Duration::from_secs(5);
 
-/// Paths within a git dir that we watch.
-const WATCH_SUBDIRS: &[&str] = &["refs/heads", "refs/remotes"];
-const WATCH_FILES: &[&str] = &["HEAD"];
+/// Subdirectories within a git dir that we watch recursively.
+const WATCH_SUBDIRS: &[&str] = &["refs/heads", "refs/remotes", "worktrees"];
 
 /// Run the file watcher loop. Spawned as a tokio task from the daemon.
 pub async fn run(daemon: Arc<Daemon>, mut shutdown_rx: watch::Receiver<bool>) {
-    let debounce = daemon
-        .config
-        .get()
-        .global
-        .watcher_debounce
-        .unwrap_or(DEFAULT_DEBOUNCE);
-
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<(PathBuf, Event)>();
 
     // Create the notify watcher — events are forwarded into the tokio channel.
@@ -89,12 +82,54 @@ pub async fn run(daemon: Arc<Daemon>, mut shutdown_rx: watch::Receiver<bool>) {
     poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        let debounce = daemon
+            .config
+            .get()
+            .global
+            .watcher_debounce
+            .unwrap_or(DEFAULT_DEBOUNCE);
+
+        let next_deadline = pending
+            .values()
+            .map(|(last_event, _)| *last_event + debounce)
+            .min();
+
+        let debounce_sleep = async {
+            match next_deadline {
+                Some(deadline) => {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+
         tokio::select! {
+            // Wake up as soon as the earliest debounced event matures.
+            _ = debounce_sleep => {}
+
             // Receive filesystem events.
             Some((path, _event)) = event_rx.recv() => {
                 // Ignore .lock files — git creates these transiently during
                 // ref updates; we'll react to the actual ref file change.
                 if path.extension().is_some_and(|ext| ext == "lock") {
+                    continue;
+                }
+
+                // Check if this is a config file change (config.toml, repos.toml, trusted_hosts)
+                if path.parent().is_some_and(|p| p == config_path.parent().unwrap_or(Path::new(""))) {
+                    let is_config_file = path.file_name().is_some_and(|f| {
+                        f == "config.toml" || f == "repos.toml" || f == "trusted_hosts"
+                    });
+                    if is_config_file {
+                        info!("⚡ {} changed, reloading", path.file_name().unwrap_or_default().to_string_lossy());
+                        crate::daemon::reload_config(&daemon).await;
+                        continue;
+                    }
+                }
+
+                // Only react to relevant git ref/HEAD paths (ignoring index,
+                // COMMIT_EDITMSG, FETCH_HEAD, etc. in the watched git_dir).
+                if !is_relevant_git_path(&path) {
                     continue;
                 }
 
@@ -107,24 +142,12 @@ pub async fn run(daemon: Arc<Daemon>, mut shutdown_rx: watch::Receiver<bool>) {
                         resolve_repo_id_for_path(&path, &watched_repos)
                             .and_then(|rid| repos_guard.get(&rid))
                             .map(|tr| match tr.last_sync {
-                                None => tr.in_sync,
-                                Some(last) => tr.in_sync || last.elapsed() < SELF_TRIGGER_SUPPRESSION,
+                                None => tr.is_in_sync(),
+                                Some(last) => tr.is_in_sync() || last.elapsed() < SELF_TRIGGER_SUPPRESSION,
                             })
                             .unwrap_or(false)
                     };
                     if dominated {
-                        continue;
-                    }
-                }
-
-                // Check if this is a config file change (config.toml, repos.toml, trusted_hosts)
-                if path.parent().is_some_and(|p| p == config_path.parent().unwrap_or(Path::new(""))) {
-                    let is_config_file = path.file_name().is_some_and(|f| {
-                        f == "config.toml" || f == "repos.toml" || f == "trusted_hosts"
-                    });
-                    if is_config_file {
-                        info!("⚡ {} changed, reloading", path.file_name().unwrap_or_default().to_string_lossy());
-                        crate::daemon::reload_config(&daemon).await;
                         continue;
                     }
                 }
@@ -141,15 +164,18 @@ pub async fn run(daemon: Arc<Daemon>, mut shutdown_rx: watch::Receiver<bool>) {
                 }
             }
 
-            // Periodically check for new repos and fire debounced events.
+            // Periodically check for new repos and newly created git subdirs.
             _ = poll_interval.tick() => {
-                // Check for newly registered repos that aren't watched yet.
                 let repos = daemon.repos.read().await;
                 for repo_id in repos.keys() {
-                    if !watched_repos.contains_key(repo_id)
-                        && let Err(e) = add_repo_watches(&mut watcher, repo_id, &mut watched_repos) {
+                    if !watched_repos.contains_key(repo_id) {
+                        if let Err(e) = add_repo_watches(&mut watcher, repo_id, &mut watched_repos) {
                             warn!("🔍  failed to watch {}: {:#}", repo_id, e);
                         }
+                    } else {
+                        // Pick up subdirs (like refs/remotes or worktrees) created after initial watch.
+                        refresh_repo_watches(&mut watcher, repo_id, &mut watched_repos);
+                    }
                 }
                 // Remove watches for repos that are no longer registered.
                 let to_remove: Vec<String> = watched_repos
@@ -209,17 +235,15 @@ fn add_repo_watches(
 
     let mut paths = Vec::new();
 
+    // Watch git_dir non-recursively so atomic renames of HEAD and packed-refs
+    // (HEAD.lock -> HEAD) keep generating events on Linux inotify.
+    watcher.watch(&git_dir, RecursiveMode::NonRecursive)?;
+    paths.push(git_dir.clone());
+
     for subdir in WATCH_SUBDIRS {
         let p = git_dir.join(subdir);
         if p.exists() {
             watcher.watch(&p, RecursiveMode::Recursive)?;
-            paths.push(p);
-        }
-    }
-    for file in WATCH_FILES {
-        let p = git_dir.join(file);
-        if p.exists() {
-            watcher.watch(&p, RecursiveMode::NonRecursive)?;
             paths.push(p);
         }
     }
@@ -230,6 +254,26 @@ fn add_repo_watches(
     );
     watched.insert(repo_id.to_string(), paths);
     Ok(())
+}
+
+/// Add watches for any watched subdirectories that were created after the repo
+/// was initially registered (e.g. `refs/remotes` or `worktrees`).
+fn refresh_repo_watches(
+    watcher: &mut RecommendedWatcher,
+    repo_id: &str,
+    watched: &mut HashMap<String, Vec<PathBuf>>,
+) {
+    let git_dir = PathBuf::from(repo_id);
+    let Some(paths) = watched.get_mut(repo_id) else {
+        return;
+    };
+    for subdir in WATCH_SUBDIRS {
+        let p = git_dir.join(subdir);
+        if p.exists() && !paths.contains(&p) && watcher.watch(&p, RecursiveMode::Recursive).is_ok()
+        {
+            paths.push(p);
+        }
+    }
 }
 
 /// Remove filesystem watches for a repo.
@@ -276,16 +320,44 @@ fn describe_change(path: &Path) -> String {
         return "HEAD changed".to_string();
     }
 
+    // packed-refs
+    if components.last() == Some(&"packed-refs") {
+        return "packed-refs changed".to_string();
+    }
+
     format!(
         "git metadata changed ({})",
         crate::daemon::display_path_label(path)
     )
 }
 
+/// Filter watched git paths to actual ref / HEAD changes so watching `git_dir`
+/// non-recursively doesn't fire on unrelated files like `index` or `FETCH_HEAD`.
+fn is_relevant_git_path(path: &Path) -> bool {
+    if is_ref_path(path, "heads") || is_ref_path(path, "remotes") {
+        return true;
+    }
+    matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("HEAD" | "packed-refs")
+    )
+}
+
+fn is_ref_path(path: &Path, kind: &str) -> bool {
+    let mut saw_refs = false;
+    for c in path.components() {
+        let s = c.as_os_str();
+        if saw_refs && s == kind {
+            return true;
+        }
+        saw_refs = s == "refs";
+    }
+    false
+}
+
 /// Check if a path is under refs/remotes/.
 fn is_remote_ref(path: &Path) -> bool {
-    path.components().any(|c| c.as_os_str() == "remotes")
-        && path.components().any(|c| c.as_os_str() == "refs")
+    is_ref_path(path, "remotes")
 }
 
 /// Given a changed path, figure out which repo_id it belongs to.

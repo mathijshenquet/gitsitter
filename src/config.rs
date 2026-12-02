@@ -63,19 +63,25 @@ fn parse_duration(s: &str) -> Result<Duration> {
     if s.is_empty() {
         anyhow::bail!("empty duration string");
     }
-    let (num, unit) = if let Some(num) = s.strip_suffix("ms") {
-        (num, "ms")
+    if let Some(num) = s.strip_suffix("ms") {
+        let n: u64 = num.parse().context("invalid duration number")?;
+        return Ok(Duration::from_millis(n));
+    }
+    let (num, mult) = if let Some(num) = s.strip_suffix('s') {
+        (num, 1u64)
+    } else if let Some(num) = s.strip_suffix('m') {
+        (num, 60u64)
+    } else if let Some(num) = s.strip_suffix('h') {
+        (num, 3600u64)
     } else {
-        (&s[..s.len() - 1], &s[s.len() - 1..])
+        let unit = s.chars().last().unwrap_or_default();
+        anyhow::bail!("unknown duration unit: {unit}");
     };
     let n: u64 = num.parse().context("invalid duration number")?;
-    match unit {
-        "ms" => Ok(Duration::from_millis(n)),
-        "s" => Ok(Duration::from_secs(n)),
-        "m" => Ok(Duration::from_secs(n * 60)),
-        "h" => Ok(Duration::from_secs(n * 3600)),
-        _ => anyhow::bail!("unknown duration unit: {unit}"),
-    }
+    let secs = n
+        .checked_mul(mult)
+        .context("duration value overflows u64 seconds")?;
+    Ok(Duration::from_secs(secs))
 }
 
 fn format_duration(d: &Duration) -> String {
@@ -91,15 +97,6 @@ fn format_duration(d: &Duration) -> String {
     } else {
         format!("{secs}s")
     }
-}
-
-fn _deserialize_duration<'de, D: Deserializer<'de>>(de: D) -> Result<Duration, D::Error> {
-    let s = String::deserialize(de)?;
-    parse_duration(&s).map_err(serde::de::Error::custom)
-}
-
-fn _serialize_duration<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_str(&format_duration(d))
 }
 
 fn deserialize_opt_duration<'de, D: Deserializer<'de>>(
@@ -155,6 +152,10 @@ struct RawConfigToml {
         skip_serializing_if = "Option::is_none"
     )]
     watcher_debounce: Option<Duration>,
+    /// Capture unknown top-level keys so we can warn instead of silently ignoring typos
+    /// or legacy `[global]` / `[repos]` / `[trusted_hosts]` sections.
+    #[serde(flatten)]
+    unknown: HashMap<String, toml::Value>,
 }
 
 /// Raw representation of repos.toml.
@@ -340,6 +341,15 @@ fn load_config_toml(path: &Path) -> Result<GlobalSettings> {
         .with_context(|| format!("failed to read config file: {}", path.display()))?;
     let raw: RawConfigToml = toml::from_str(&text)
         .with_context(|| format!("failed to parse config file: {}", path.display()))?;
+    if !raw.unknown.is_empty() {
+        let mut keys: Vec<&str> = raw.unknown.keys().map(|k| k.as_str()).collect();
+        keys.sort();
+        tracing::warn!(
+            "ignoring unknown key(s) in {}: {} (config.toml uses flat top-level keys; repos live in repos.toml and trusted hosts in trusted_hosts)",
+            path.display(),
+            keys.join(", ")
+        );
+    }
     Ok(GlobalSettings {
         refresh_interval: raw.refresh_interval.unwrap_or(Duration::from_secs(60)),
         colors: raw.colors.unwrap_or(true),
@@ -410,11 +420,14 @@ fn load_repos_toml(path: &Path) -> Result<HashMap<String, RepoConfig>> {
         .collect())
 }
 
-/// Save repos.toml atomically.
+/// Save repos.toml atomically (sorted by repo path for deterministic diffs).
 fn save_repos_toml(path: &Path, repos: &HashMap<String, RepoConfig>) -> Result<()> {
-    let raw: RawReposToml = repos
-        .iter()
-        .map(|(k, v)| {
+    let mut keys: Vec<&String> = repos.keys().collect();
+    keys.sort();
+    let raw: RawReposToml = keys
+        .into_iter()
+        .map(|k| {
+            let v = &repos[k];
             (
                 k.clone(),
                 RawRepoConfig {
@@ -959,5 +972,34 @@ mod tests {
             config.repos["repo-a"].refresh_interval,
             Some(Duration::from_secs(300))
         );
+    }
+
+    #[test]
+    fn parse_duration_non_ascii_fails_without_panic() {
+        assert!(parse_duration("5é").is_err());
+        assert!(parse_duration("é").is_err());
+    }
+
+    #[test]
+    fn parse_duration_overflow_fails_without_panic() {
+        assert!(parse_duration("9999999999999999999h").is_err());
+        assert!(parse_duration("9999999999999999999m").is_err());
+    }
+
+    #[test]
+    fn save_repos_toml_is_sorted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repos.toml");
+        let mut repos = HashMap::new();
+        repos.insert("/z/repo".to_string(), RepoConfig::default());
+        repos.insert("/a/repo".to_string(), RepoConfig::default());
+        repos.insert("/m/repo".to_string(), RepoConfig::default());
+
+        save_repos_toml(&path, &repos).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let pos_a = text.find("/a/repo").unwrap();
+        let pos_m = text.find("/m/repo").unwrap();
+        let pos_z = text.find("/z/repo").unwrap();
+        assert!(pos_a < pos_m && pos_m < pos_z);
     }
 }
