@@ -418,6 +418,16 @@ pub fn is_worktree_operation_in_progress(worktree_path: &Path) -> bool {
     }
 }
 
+/// Check whether `worktree_path` currently has `branch_name` checked out as `HEAD`.
+pub fn is_worktree_on_branch(worktree_path: &Path, branch_name: &str) -> bool {
+    let Ok(repo) = git2::Repository::open(worktree_path) else {
+        return false;
+    };
+    repo.head()
+        .ok()
+        .is_some_and(|head| head.is_branch() && head.shorthand() == Some(branch_name))
+}
+
 /// Check if a worktree has any staged or unstaged changes to tracked files.
 /// Untracked files do NOT count as dirty.
 pub fn is_worktree_dirty(worktree_path: &Path) -> Result<bool> {

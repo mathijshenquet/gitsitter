@@ -1217,7 +1217,9 @@ async fn wait_for_daemon_stopped(paths: &Paths, timeout: std::time::Duration) ->
     let poll_interval = std::time::Duration::from_millis(50);
 
     while start.elapsed() < timeout {
-        if !transport::is_daemon_running(&paths.socket_path) {
+        if !transport::is_daemon_running(&paths.socket_path)
+            && !crate::daemon::is_daemon_lock_held(&paths.daemon_pid)
+        {
             return true;
         }
         tokio::time::sleep(poll_interval).await;

@@ -844,11 +844,13 @@ async fn sync_loop(daemon: SharedDaemon, mut shutdown_rx: watch::Receiver<bool>)
             break;
         }
 
-        // Collect repos that are due for a sync (purely in-memory under read lock)
+        // Collect repos that are due for a sync (purely in-memory under read lock),
+        // ordered least-recently-synced first (never-synced highest priority) so
+        // busy repos cannot starve other repos across ticks.
         let repos_to_sync: Vec<(String, Arc<Mutex<()>>)> = {
             let repos = daemon.repos.read().await;
             let config = daemon.config.get();
-            let mut due = Vec::new();
+            let mut due: Vec<(Option<Instant>, String, Arc<Mutex<()>>)> = Vec::new();
 
             for (repo_id, tracked) in repos.iter() {
                 if tracked.is_in_sync() {
@@ -874,10 +876,15 @@ async fn sync_loop(daemon: SharedDaemon, mut shutdown_rx: watch::Receiver<bool>)
                 };
 
                 if is_due {
-                    due.push((repo_id.clone(), Arc::clone(&tracked.sync_lock)));
+                    due.push((
+                        tracked.last_sync,
+                        repo_id.clone(),
+                        Arc::clone(&tracked.sync_lock),
+                    ));
                 }
             }
-            due
+            due.sort_by_key(|(last_sync, _, _)| *last_sync);
+            due.into_iter().map(|(_, id, lock)| (id, lock)).collect()
         };
 
         // Sync due repos concurrently up to MAX_CONCURRENT_SYNCS. Acquire the
@@ -953,6 +960,11 @@ async fn sync_repo_inner(daemon: &SharedDaemon, repo_id: &str) -> Result<Vec<Syn
     let repo_label = repo_log_label(repo_id);
     let mut had_activity = false;
     let mut events: Vec<SyncEvent> = Vec::new();
+
+    // Skip if repo was untracked/purged before this worker started
+    if !daemon.repos.read().await.contains_key(repo_id) {
+        return Ok(events);
+    }
 
     // 1. Check repo exists
     if !repo_path.exists() {
@@ -1089,7 +1101,18 @@ async fn sync_repo_inner(daemon: &SharedDaemon, repo_id: &str) -> Result<Vec<Syn
     // Re-read worktrees, occupancy, and branches after fetch so remote_oid
     // reflects the freshly fetched remote tracking refs (FastForwardRef) and
     // any branch checked out during the fetch isn't updated via update-ref.
-    let worktrees = git_ops::list_worktrees(&repo_path).unwrap_or(worktrees);
+    // If occupancy discovery fails, skip mutations rather than acting on stale data.
+    let worktrees = match git_ops::list_worktrees(&repo_path) {
+        Ok(wts) => wts,
+        Err(e) => {
+            repo_warn!(
+                repo_label,
+                "failed to refresh worktrees after fetch, skipping branch updates: {:#}",
+                e
+            );
+            return Ok(events);
+        }
+    };
     let occupancy = git_ops::branch_occupancy_from(&worktrees);
     let branches = git_ops::list_branches(&repo_path).unwrap_or(branches);
 
@@ -1527,6 +1550,16 @@ async fn execute_action(
             let remote_oid = branch.remote_oid.clone()?;
             let wt_path = occupancy.get(&branch.name)?;
             let wt_path_buf = PathBuf::from(wt_path);
+            // Revalidate HEAD right before merging so a branch switch since
+            // occupancy discovery cannot fast-forward the wrong branch.
+            if !git_ops::is_worktree_on_branch(&wt_path_buf, &branch.name) {
+                repo_info!(
+                    repo_label,
+                    "skipping ff-merge :{} — worktree HEAD changed",
+                    branch.name
+                );
+                return None;
+            }
             match git_ops::git_ff_merge(&wt_path_buf, upstream_name, git_path_ref, GIT_TIMEOUT_SECS)
                 .await
             {
@@ -1567,6 +1600,19 @@ async fn execute_action(
 
         SyncAction::FastForwardRef => {
             let remote_oid = branch.remote_oid.clone()?;
+            // Guard against the branch becoming checked out in a worktree
+            // since the post-fetch occupancy scan.
+            let now_checked_out = git_ops::branch_occupancy(repo_path)
+                .map(|occ| occ.contains_key(&branch.name))
+                .unwrap_or(true);
+            if now_checked_out {
+                repo_info!(
+                    repo_label,
+                    "skipping update-ref :{} — branch is now checked out",
+                    branch.name
+                );
+                return None;
+            }
             match git_ops::git_update_ref(
                 repo_path,
                 ref_name,
@@ -1778,6 +1824,15 @@ fn strip_windows_device_prefix(path: &str) -> String {
     path.strip_prefix(r"\\?\")
         .unwrap_or(path)
         .replace('\\', "/")
+}
+
+/// Check whether another daemon process currently holds the exclusive daemon lock.
+pub fn is_daemon_lock_held(daemon_pid: &Path) -> bool {
+    let lock_path = daemon_pid.with_extension("lock");
+    if !lock_path.exists() {
+        return false;
+    }
+    acquire_daemon_lock(daemon_pid).is_err()
 }
 
 /// Acquire a non-blocking exclusive process lock beside `daemon_pid` so two
