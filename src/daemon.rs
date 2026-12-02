@@ -228,7 +228,9 @@ pub async fn run_daemon(paths: &Paths) -> Result<()> {
     // 1. Ensure directories exist
     paths.ensure_dirs()?;
 
-    // 1b. Single-instance guard: refuse to hijack an already-running daemon's socket.
+    // 1b. Single-instance guard: acquire an exclusive non-blocking process lock
+    // held through shutdown cleanup so concurrent starts cannot race on bind/unlink.
+    let _daemon_lock = acquire_daemon_lock(&paths.daemon_pid)?;
     if transport::is_daemon_running(&paths.socket_path) {
         anyhow::bail!(
             "gitsitter daemon is already running (active endpoint at {})",
@@ -381,9 +383,10 @@ pub async fn run_daemon(paths: &Paths) -> Result<()> {
     })
     .await;
 
-    // 14. Cleanup: remove endpoint and PID file
+    // 14. Cleanup: remove endpoint and PID file before releasing the process lock
     transport::cleanup_endpoint(&paths.socket_path);
     let _ = std::fs::remove_file(&paths.daemon_pid);
+    drop(_daemon_lock);
 
     info!("daemon stopped cleanly");
     Ok(())
@@ -815,6 +818,7 @@ async fn sync_loop(daemon: SharedDaemon, mut shutdown_rx: watch::Receiver<bool>)
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_SYNCS));
+    let mut in_flight: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
 
     loop {
         tokio::select! {
@@ -822,17 +826,22 @@ async fn sync_loop(daemon: SharedDaemon, mut shutdown_rx: watch::Receiver<bool>)
             _ = daemon.sync_notify.notified() => {
                 // Immediate sync requested
             }
+            Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {
+                // A background worker finished; pick up any remaining due repos immediately.
+            }
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
-                    info!("sync loop shutting down");
-                    return;
+                    break;
                 }
             }
         }
 
+        // Reap any other completed worker handles.
+        while in_flight.try_join_next().is_some() {}
+
         // Check shutdown
         if *shutdown_rx.borrow() {
-            return;
+            break;
         }
 
         // Collect repos that are due for a sync (purely in-memory under read lock)
@@ -871,28 +880,39 @@ async fn sync_loop(daemon: SharedDaemon, mut shutdown_rx: watch::Receiver<bool>)
             due
         };
 
-        // Sync due repos concurrently (bounded by MAX_CONCURRENT_SYNCS).
-        // Acquiring `sync_lock` before spawning ensures subsequent 1s ticks
-        // immediately see `is_in_sync() == true` and never queue duplicate tasks.
+        // Sync due repos concurrently up to MAX_CONCURRENT_SYNCS. Acquire the
+        // semaphore permit before locking `sync_lock` so unstarted repos stay
+        // unlocked (explicit `gitsitter sync` / `check --sync` can bypass a busy
+        // background queue, and untracked repos are never queued).
         for (repo_id, lock) in repos_to_sync {
+            let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                break;
+            };
             let Ok(guard) = lock.try_lock_owned() else {
                 continue;
             };
             let d = Arc::clone(&daemon);
-            let sem = Arc::clone(&semaphore);
-            let shutdown = shutdown_rx.clone();
-            tokio::spawn(async move {
+            in_flight.spawn(async move {
+                let _permit = permit;
                 let _repo_guard = guard;
-                let Ok(_permit) = sem.acquire_owned().await else {
-                    return;
-                };
-                if *shutdown.borrow() {
-                    return;
-                }
                 if let Err(e) = sync_repo_inner(&d, &repo_id).await {
                     repo_warn!(repo_log_label(&repo_id), "sync error: {:#}", e);
                 }
             });
+        }
+    }
+
+    info!("sync loop shutting down");
+    if !in_flight.is_empty() {
+        // Give active background syncs a brief window to finish cleanly; abort
+        // and join any stragglers so no git child outlives socket/lock cleanup.
+        let drained = tokio::time::timeout(Duration::from_secs(4), async {
+            while in_flight.join_next().await.is_some() {}
+        })
+        .await;
+        if drained.is_err() {
+            in_flight.abort_all();
+            while in_flight.join_next().await.is_some() {}
         }
     }
 }
@@ -988,9 +1008,8 @@ async fn sync_repo_inner(daemon: &SharedDaemon, repo_id: &str) -> Result<Vec<Syn
     let git_path = config.global.git_path.clone();
     let git_path_ref = git_path.as_deref();
 
-    // 3. Discover worktrees and build branch occupancy map
+    // 3. Discover worktrees (needed for fetch working dir)
     let worktrees = git_ops::list_worktrees(&repo_path).unwrap_or_default();
-    let occupancy = git_ops::branch_occupancy_from(&worktrees);
 
     // 4. List branches (needed to determine remotes for fetch)
     let branches = git_ops::list_branches(&repo_path).unwrap_or_default();
@@ -1067,8 +1086,11 @@ async fn sync_repo_inner(daemon: &SharedDaemon, repo_id: &str) -> Result<Vec<Syn
         }
     }
 
-    // Re-read branches after fetch so remote_oid / local_oid reflect the
-    // freshly fetched remote tracking refs (critical for FastForwardRef).
+    // Re-read worktrees, occupancy, and branches after fetch so remote_oid
+    // reflects the freshly fetched remote tracking refs (FastForwardRef) and
+    // any branch checked out during the fetch isn't updated via update-ref.
+    let worktrees = git_ops::list_worktrees(&repo_path).unwrap_or(worktrees);
+    let occupancy = git_ops::branch_occupancy_from(&worktrees);
     let branches = git_ops::list_branches(&repo_path).unwrap_or(branches);
 
     // Build a set of canonical branches per (remote, remote_ref) pair,
@@ -1756,6 +1778,63 @@ fn strip_windows_device_prefix(path: &str) -> String {
     path.strip_prefix(r"\\?\")
         .unwrap_or(path)
         .replace('\\', "/")
+}
+
+/// Acquire a non-blocking exclusive process lock beside `daemon_pid` so two
+/// daemon starts cannot race past the socket check and unlink each other's endpoint.
+fn acquire_daemon_lock(daemon_pid: &Path) -> Result<std::fs::File> {
+    let lock_path = daemon_pid.with_extension("lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("failed to open daemon lock file: {}", lock_path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                anyhow::bail!(
+                    "gitsitter daemon is already running (lock held on {})",
+                    lock_path.display()
+                );
+            }
+            return Err(err).context("failed to acquire daemon process lock");
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+        };
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle() as _,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut overlapped,
+            )
+        };
+        if ok == 0 {
+            anyhow::bail!(
+                "gitsitter daemon is already running (lock held on {})",
+                lock_path.display()
+            );
+        }
+    }
+
+    Ok(file)
 }
 
 async fn wait_for_shutdown_signal(shutdown_rx: &mut watch::Receiver<bool>) -> Result<()> {
